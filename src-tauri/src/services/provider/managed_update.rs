@@ -174,8 +174,34 @@ pub(crate) fn non_model_settings(
                 }
             }
             if matches!(app, AppType::Gemini) {
+                if let Some(catalog) = root.remove("modelCatalog") {
+                    let models =
+                        crate::gemini_config::catalog_models(&catalog).ok_or_else(invalid)?;
+                    let selected = settings
+                        .pointer("/env/GEMINI_MODEL")
+                        .or_else(|| settings.pointer("/config/model/name"))
+                        .and_then(serde_json::Value::as_str)
+                        .ok_or_else(invalid)?;
+                    if !models.contains(&selected) {
+                        return Err(invalid());
+                    }
+                }
                 if let Some(config) = root.get_mut("config") {
                     let config = config.as_object_mut().ok_or_else(invalid)?;
+                    if let Some(model) = config.get_mut("model") {
+                        let model = model.as_object_mut().ok_or_else(invalid)?;
+                        if let Some(name) = model.remove("name") {
+                            if !name
+                                .as_str()
+                                .is_some_and(crate::gemini_config::valid_model_id)
+                            {
+                                return Err(invalid());
+                            }
+                        }
+                        if model.is_empty() {
+                            config.remove("model");
+                        }
+                    }
                     if let Some(experimental) = config.get_mut("experimental") {
                         let experimental = experimental.as_object_mut().ok_or_else(invalid)?;
                         if let Some(enabled) = experimental.remove("contextManagement") {
@@ -524,7 +550,7 @@ mod tests {
                 AppType::Gemini,
                 KeyTool::GeminiCli,
                 json!({"env":{"GOOGLE_GEMINI_BASE_URL":"https://api.osirclaw.com","GEMINI_MODEL":"a"}}),
-                json!({"env":{"GOOGLE_GEMINI_BASE_URL":"https://api.osirclaw.com","GEMINI_MODEL":"b"}}),
+                json!({"env":{"GOOGLE_GEMINI_BASE_URL":"https://api.osirclaw.com"},"config":{"model":{"name":"b"}},"modelCatalog":{"models":[{"model":"a"},{"model":"b"}]}}),
             ),
             (
                 AppType::OpenCode,

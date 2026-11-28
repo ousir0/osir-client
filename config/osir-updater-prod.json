@@ -4,5 +4,5 @@
   "pubkey": "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IDhGMzkyQUZBNzAwQ0VEQzcKUldUSDdReHcraW81anhGajdiVzVzMnBaRXFsdUx6bHJhNjFDWVprckFYR0JRRkVBUm5EWGlUSW0K",
   "endpoint": "https://osirclaw.com/api/v1/osir-client/updater/prod.json",
   "downloadBaseUrl": "https://osirclaw.com/client-release/",
-  "notes": "修复 Codex 官方登录刷新后无法恢复原配置或保存连接的问题。\n获取不到模型时保留已有选择。模型保存后若尚未接入聚合，可以直接重试接入。\n修复部分 Codex 模型手动选择的思考等级未生效，以及部分自定义接口地址被误判为 xAI 的问题。\n修复 Codex 通过 AWS Bedrock 使用 Claude 时，部分带工具的请求被拒绝的问题。\n修复记住的窗口尺寸异常时，重新打开只显示一条白条的问题。"
+  "notes": "修复 Gemini CLI 连接只保留默认模型的问题。获取并保存后，可以从已保存的模型目录切换。\n修复修改默认模型后无法保存或切换的问题。\n每个工具自动保留最近 5 份配置快照，修复旧快照累积导致供应商无法新增、修改或删除的问题。"
 }

@@ -8,6 +8,7 @@
 //! （旧版回填进来的整份 `settings.json`、非关键的环境变量）不投影，它们归用户和客户端。
 
 use serde_json::{json, Value};
+use std::path::Path;
 
 use crate::live::floor;
 use crate::live::patch::dotenv::DotenvPatch;
@@ -24,6 +25,7 @@ pub const BASE_URL_ENV: &str = "GOOGLE_GEMINI_BASE_URL";
 pub const API_KEY_ENV: &str = "GEMINI_API_KEY";
 const MODEL_ENV: &str = "GEMINI_MODEL";
 const DEFAULT_HISTORY_WINDOW_MAX_TOKENS: u64 = 150_000;
+const CATALOG_FLAG_MARKER: &str = "osir-client-catalog-flag";
 
 /// 一个供应商在 Gemini CLI 两个文件里拥有的键。
 #[derive(Debug, Clone, PartialEq)]
@@ -36,6 +38,7 @@ pub struct GeminiProjection {
     pub selected_type: Option<&'static str>,
     /// `model.name`（Gemini CLI 的 `/model` 写在这里）。行里没有就从 live 删掉。
     pub model_name: Option<Value>,
+    pub catalog: Vec<String>,
     /// `experimental.contextManagement`，启用 Gemini CLI 的历史压缩。
     pub context_management: Option<Value>,
     /// `contextManagement.historyWindow.maxTokens`，供应商对应的压缩阈值。
@@ -60,6 +63,17 @@ impl GeminiProjection {
             .pointer("/config/model/name")
             .filter(|value| !value.is_null())
             .cloned();
+        let catalog = if official {
+            Vec::new()
+        } else {
+            settings
+                .get("modelCatalog")
+                .and_then(crate::gemini_config::catalog_models)
+                .unwrap_or_default()
+                .into_iter()
+                .map(str::to_owned)
+                .collect()
+        };
         let context_management = settings
             .pointer("/config/experimental/contextManagement")
             .filter(|value| !value.is_null())
@@ -78,6 +92,7 @@ impl GeminiProjection {
                 SELECTED_TYPE_API_KEY
             }),
             model_name,
+            catalog,
             context_management: Some(context_management),
             history_window_max_tokens: Some(history_window_max_tokens),
         }
@@ -89,6 +104,7 @@ impl GeminiProjection {
             env: Vec::new(),
             selected_type: None,
             model_name: None,
+            catalog: Vec::new(),
             context_management: None,
             history_window_max_tokens: None,
         }
@@ -112,6 +128,7 @@ impl GeminiProjection {
             env,
             selected_type: Some(SELECTED_TYPE_API_KEY),
             model_name: route.model_name.clone(),
+            catalog: route.catalog.clone(),
             context_management: route.context_management.clone(),
             history_window_max_tokens: route.history_window_max_tokens.clone(),
         }
@@ -146,6 +163,53 @@ impl GeminiProjection {
             None => patch.remove.push(history_window_max_tokens_path()),
         }
         patch
+    }
+
+    pub(crate) fn apply_catalog(
+        &self,
+        path: &Path,
+        doc: &mut Value,
+    ) -> Result<(), crate::live::patch::LiveWriteError> {
+        let root = KeyPath::new(&["modelConfigs", "modelDefinitions"]);
+        let flag = KeyPath::new(&["experimental", "dynamicModelConfiguration"]);
+        let marker = root.child(CATALOG_FLAG_MARKER);
+        let marker_value =
+            json!({"tier":"custom","family":"custom","isVisible":false,"displayName":"OSIR API"});
+        let prior_flag = crate::live::patch::json::value_at(doc, &flag);
+        let owns_flag = crate::live::patch::json::value_at(doc, &marker) == Some(&marker_value);
+        let active = !self.catalog.is_empty()
+            && prior_flag.is_none_or(|value| value.as_bool() == Some(true));
+        let defined = |id: &str| json!({"tier":"custom","family":"custom","isVisible":true,"displayName":id,"dialogDescription":"OSIR API"});
+        let mut patch = JsonPatch::default();
+        if let Some(entries) =
+            crate::live::patch::json::value_at(doc, &root).and_then(Value::as_object)
+        {
+            for (id, value) in entries {
+                if (!active || !self.catalog.contains(id)) && *value == defined(id) {
+                    patch.remove.push(root.child(id));
+                }
+            }
+        }
+        if active {
+            for id in &self.catalog {
+                if !matches!(
+                    id.as_str(),
+                    "__proto__" | "constructor" | "prototype" | CATALOG_FLAG_MARKER
+                ) {
+                    patch.seed.push((root.child(id), defined(id)));
+                }
+            }
+            if prior_flag.is_none() {
+                patch.seed.push((flag, json!(true)));
+                patch.seed.push((marker, marker_value));
+            }
+        } else if owns_flag {
+            if prior_flag.and_then(Value::as_bool) == Some(true) {
+                patch.remove.push(flag);
+            }
+            patch.remove.push(marker);
+        }
+        patch.apply_to(path, doc)
     }
 
     /// 摘要用的规范形式。
@@ -310,6 +374,43 @@ mod tests {
         );
         assert_eq!(proxy.context_management, Some(json!(true)));
         assert_eq!(proxy.history_window_max_tokens, Some(json!(150000)));
+    }
+
+    #[test]
+    fn published_catalog_preserves_user_models_and_is_removed_on_switch() {
+        let path = Path::new("settings.json");
+        let original = json!({
+            "modelConfigs": {"modelDefinitions": {"example-b": {"displayName":"User entry"}}},
+            "experimental": {"other": true},
+            "mcpServers": {"keep": {}},
+        });
+        let mut settings = original.clone();
+        let apply = |settings: &mut Value, ids: &[&str]| {
+            let mut projection = GeminiProjection::empty();
+            projection.catalog = ids.iter().map(|id| (*id).into()).collect();
+            projection.apply_catalog(path, settings).unwrap();
+        };
+        apply(&mut settings, &["example-a", "example-b"]);
+        assert_eq!(settings["experimental"]["dynamicModelConfiguration"], true);
+        assert_eq!(
+            settings["modelConfigs"]["modelDefinitions"]["example-a"]["displayName"],
+            "example-a"
+        );
+        assert_eq!(
+            settings["modelConfigs"]["modelDefinitions"]["example-b"]["displayName"],
+            "User entry"
+        );
+        apply(&mut settings, &["example-c"]);
+        let definitions = &settings["modelConfigs"]["modelDefinitions"];
+        assert!(definitions.get("example-a").is_none());
+        assert!(definitions.get("example-c").is_some());
+        apply(&mut settings, &[]);
+        assert_eq!(settings, original);
+
+        settings["experimental"]["dynamicModelConfiguration"] = json!(false);
+        let opted_out = settings.clone();
+        apply(&mut settings, &["example-a"]);
+        assert_eq!(settings, opted_out);
     }
 
     #[test]

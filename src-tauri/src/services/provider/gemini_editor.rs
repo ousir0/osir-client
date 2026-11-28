@@ -21,7 +21,7 @@ use crate::error::AppError;
 use crate::live::engine::read_current;
 use crate::live::floor;
 use crate::live::patch::dotenv::{self, DotenvPatch};
-use crate::live::patch::json::{self as patch_json, value_at, JsonPatch};
+use crate::live::patch::json::{self as patch_json, value_at};
 use crate::live::patch::{KeyPath, LivePatch, LiveWriteError};
 use crate::live::project::gemini::GeminiProjection;
 use crate::mode::state::{op, PendingTarget};
@@ -308,7 +308,7 @@ impl LivePatch for EnvWrite<'_> {
 /// 关键字段保留 live 原来的值），再换关键字段。
 pub(crate) struct SettingsWrite<'a> {
     pub edits: Option<&'a GeminiEdits>,
-    pub key_fields: Option<JsonPatch>,
+    pub projection: Option<&'a crate::live::project::gemini::GeminiProjection>,
 }
 
 impl LivePatch for SettingsWrite<'_> {
@@ -332,8 +332,9 @@ impl LivePatch for SettingsWrite<'_> {
                 restore(&mut doc, &floor_path.0, value);
             }
         }
-        if let Some(key_fields) = &self.key_fields {
-            key_fields.apply_to(path, &mut doc)?;
+        if let Some(projection) = self.projection {
+            projection.settings_patch().apply_to(path, &mut doc)?;
+            projection.apply_catalog(path, &mut doc)?;
         }
         patch_json::serialize(path, &doc, &style)
     }
@@ -468,7 +469,7 @@ mod tests {
     fn settings_apply(edits: &GeminiEdits, live: &Value) -> Result<Value, LiveWriteError> {
         let out = SettingsWrite {
             edits: Some(edits),
-            key_fields: None,
+            projection: None,
         }
         .apply(
             Path::new("settings.json"),

@@ -221,19 +221,31 @@ pub fn osir_set_connection_mode_with_sources(
         if !fragment.is_object() || desired.get(key).is_some_and(|v| !v.is_object()) {
             return Err(osir_restore_error());
         }
-        let fallback = fragment
+        let models = fragment
             .get("models")
             .and_then(Value::as_object)
-            .and_then(|models| models.keys().next())
+            .ok_or_else(osir_restore_error)?;
+        let valid_model = |reference: &str| {
+            reference
+                .split_once('/')
+                .is_some_and(|(id, model)| id == provider.id && models.contains_key(model))
+        };
+        let fallback = models
+            .keys()
+            .next()
             .map(|model| format!("{}/{model}", provider.id));
         let applied_model = model_id
             .map(str::to_owned)
+            .or_else(|| {
+                desired
+                    .get("model")
+                    .and_then(Value::as_str)
+                    .filter(|model| valid_model(model))
+                    .map(str::to_owned)
+            })
             .or(fallback)
             .ok_or_else(osir_restore_error)?;
-        if !applied_model
-            .split_once('/')
-            .is_some_and(|(id, model)| id == provider.id && !model.trim().is_empty())
-        {
+        if !valid_model(&applied_model) {
             return Err(osir_restore_error());
         }
         let proven_native = previous
@@ -509,7 +521,7 @@ fn edit_config(
     resolve_path: impl FnOnce() -> Result<PathBuf, AppError>,
     edit: impl FnOnce(&mut Value),
 ) -> Result<bool, AppError> {
-    try_edit_config(resolve_path, |config| {
+    try_edit_config(resolve_path, |_, config| {
         edit(config);
         Ok(())
     })
@@ -518,13 +530,13 @@ fn edit_config(
 /// Like `edit_config`, but the edit may reject the change; nothing is written then.
 fn try_edit_config(
     resolve_path: impl FnOnce() -> Result<PathBuf, AppError>,
-    edit: impl FnOnce(&mut Value) -> Result<(), AppError>,
+    edit: impl FnOnce(&Path, &mut Value) -> Result<(), AppError>,
 ) -> Result<bool, AppError> {
     let _guard = opencode_config_lock().lock()?;
     let path = resolve_path()?;
     let mut document = OpenCodeDocument::load(&path)?;
     let mut desired = document.document.value().clone();
-    edit(&mut desired)?;
+    edit(&path, &mut desired)?;
     if !document.document.apply(&desired)? {
         return Ok(false);
     }
@@ -894,7 +906,7 @@ pub fn set_provider_with_format(
     config: Value,
     format: OpenCodeConfigFormat,
 ) -> Result<(), AppError> {
-    try_edit_config(get_opencode_config_path, |full_config| {
+    try_edit_config(get_opencode_config_path, |path, full_config| {
         let key = match format {
             OpenCodeConfigFormat::V1 => {
                 if full_config
@@ -935,6 +947,31 @@ pub fn set_provider_with_format(
                 full_config[key] = json!({});
             }
             None => full_config[key] = json!({}),
+        }
+        if let Some(mut record) = read_osir_restore()? {
+            let tracked = match format {
+                OpenCodeConfigFormat::V1 => &record.nodes,
+                OpenCodeConfigFormat::V2 => &record.native_nodes,
+            };
+            if !record.restored && record.path == path && tracked.contains_key(id) {
+                if !osir_restore_matches(&record, full_config) {
+                    return Err(osir_restore_error());
+                }
+                let nodes = match format {
+                    OpenCodeConfigFormat::V1 => &mut record.nodes,
+                    OpenCodeConfigFormat::V2 => &mut record.native_nodes,
+                };
+                let (_, written) = nodes.get_mut(id).ok_or_else(osir_restore_error)?;
+                if !written.contains(&config) {
+                    written.push(config.clone());
+                    // Either the prior or the new node remains safe to restore
+                    // if publishing the updated config subsequently fails.
+                    crate::config::atomic_write_private(
+                        &osir_restore_path(),
+                        &serde_json::to_vec(&record).map_err(|_| osir_restore_error())?,
+                    )?;
+                }
+            }
         }
         full_config[key][id] = config;
         Ok(())
@@ -1127,7 +1164,7 @@ mod tests {
             } else {
                 json!({"npm":"@ai-sdk/openai-compatible", "options":{"baseURL":"https://fixture.invalid/v1","apiKey":"fixture-only"}, "models":{"first":{},"second":{}}})
             };
-            let row = crate::provider::Provider::with_id(
+            let mut row = crate::provider::Provider::with_id(
                 "manual".into(),
                 "Manual".into(),
                 fragment,
@@ -1149,6 +1186,22 @@ mod tests {
             assert_eq!(
                 read_osir_restore().unwrap().unwrap().applied_models.len(),
                 2
+            );
+            row.settings_config["models"]["third"] = json!({});
+            write_provider(&row).unwrap();
+            assert!(
+                osir_set_connection_mode_with_sources(Some(&row), Some("manual/missing"), &[])
+                    .is_err()
+            );
+            osir_set_connection_mode_with_sources(Some(&row), None, &[]).unwrap();
+            assert_eq!(
+                get_default_model().unwrap().as_deref(),
+                Some("manual/second")
+            );
+            osir_set_connection_mode_with_sources(Some(&row), Some("manual/third"), &[]).unwrap();
+            assert_eq!(
+                get_default_model().unwrap().as_deref(),
+                Some("manual/third")
             );
             osir_set_connection_mode_with_sources(None, None, &[row.id.clone()]).unwrap();
             assert_eq!(read_opencode_config().unwrap(), original);

@@ -1,4 +1,5 @@
 import { Trash2 } from "lucide-react";
+import { invoke } from "@tauri-apps/api/core";
 import { useCallback, useEffect, useRef, useState } from "react";
 import {
   Dialog,
@@ -34,6 +35,8 @@ import {
   applyConnectionContext,
   readConnectionContext,
   readConnection,
+  modelNames,
+  setGeminiModels,
   isCodexConversationModel,
   TOOL_NAMES,
   type ConnectionToolId,
@@ -46,6 +49,7 @@ export function ConnectionDrawer({
   provider,
   onClose,
   onSaved,
+  savedRowOnly = false,
   preview,
   initialSource = "account",
   reconnectName,
@@ -56,6 +60,7 @@ export function ConnectionDrawer({
   provider?: Provider;
   onClose: () => void;
   onSaved: (p: Provider) => void;
+  savedRowOnly?: boolean;
   preview: boolean;
   initialSource?: "manual" | "account";
   reconnectName?: string;
@@ -76,7 +81,7 @@ export function ConnectionDrawer({
               : "https://api.osirclaw.com",
           apiKey: "",
           model:
-            tool === "dsh" && provider
+            (tool === "dsh" || tool === "gemini") && provider
               ? readConnection(provider, tool).model
               : "",
           protocol:
@@ -89,7 +94,10 @@ export function ConnectionDrawer({
                   : "openai_chat",
         },
   );
-  const [models, setModels] = useState<string[]>([]);
+  const [models, setModels] = useState<string[]>(() =>
+    tool === "gemini" && provider ? modelNames(provider, tool) : [],
+  );
+  const [catalogChanged, setCatalogChanged] = useState(false);
   const [context, setContext] = useState(() =>
     readConnectionContext(provider, tool),
   );
@@ -121,13 +129,19 @@ export function ConnectionDrawer({
   const [baseError, setBaseError] = useState("");
   const [editBase, setEditBase] = useState<Record<string, unknown>>();
   const [loadingBase, setLoadingBase] = useState(
-    !preview && !!provider && !managed && tool !== "opencode" && tool !== "dsh",
+    !preview &&
+      !!provider &&
+      !managed &&
+      !savedRowOnly &&
+      tool !== "opencode" &&
+      tool !== "dsh",
   );
   useEffect(() => {
     if (
       preview ||
       !provider ||
       managed ||
+      savedRowOnly ||
       tool === "opencode" ||
       tool === "dsh"
     )
@@ -170,7 +184,7 @@ export function ConnectionDrawer({
     return () => {
       cancelled = true;
     };
-  }, [provider, tool, preview, loadRevision, managed]);
+  }, [provider, tool, preview, loadRevision, managed, savedRowOnly]);
   const requestLeave = (action: () => void) => {
     if (pending.current) return;
     leaveAction.current = action;
@@ -183,6 +197,10 @@ export function ConnectionDrawer({
     tool === "codex" &&
     (value.hideAggregationName ?? true) !==
       (provider?.meta?.hideAggregationName ?? true);
+  const defaultChanged = (value: ConnectionDraft) =>
+    !!provider &&
+    (tool === "dsh" || tool === "gemini") &&
+    value.model !== readConnection(provider, tool).model;
   const set = (key: keyof ConnectionDraft, value: string) => {
     const next = { ...draft, [key]: value };
     setDraft(next);
@@ -190,8 +208,8 @@ export function ConnectionDrawer({
       managed
         ? next.name.trim() !== provider?.name ||
             aggregationChanged(next) ||
-            (tool === "dsh" &&
-              next.model !== readConnection(provider!, tool).model)
+            defaultChanged(next) ||
+            catalogChanged
         : true,
     );
     if (key === "baseUrl" || key === "apiKey" || key === "protocol")
@@ -205,11 +223,12 @@ export function ConnectionDrawer({
       if (preview)
         throw new Error("浏览器预览不连接真实服务。请在桌面客户端获取模型。");
       if (
+        !managed &&
         !draft.apiKey.trim() &&
         !(tool === "dsh" && provider?.settingsConfig._osirDshKey)
       )
         throw new Error("请先填写密钥。");
-      validateEndpoint();
+      if (!managed) validateEndpoint();
       const apiFormat =
         draft.protocol === "gemini_native"
           ? "google-generative-ai"
@@ -217,20 +236,25 @@ export function ConnectionDrawer({
             ? "anthropic-messages"
             : draft.protocol;
       const list =
-        tool === "dsh" && provider && !draft.apiKey.trim()
-          ? await fetchDshModelsForProvider(
-              provider.id,
-              draft.baseUrl.trim(),
-              apiFormat,
-            )
-          : await fetchModelsForConfig(
-              draft.baseUrl.trim(),
-              draft.apiKey.trim(),
-              false,
-              undefined,
-              undefined,
-              { apiFormat },
-            );
+        managed && provider
+          ? await invoke<Array<{ id: string }>>("osir_provider_models", {
+              tool,
+              providerId: provider.id,
+            })
+          : tool === "dsh" && provider && !draft.apiKey.trim()
+            ? await fetchDshModelsForProvider(
+                provider.id,
+                draft.baseUrl.trim(),
+                apiFormat,
+              )
+            : await fetchModelsForConfig(
+                draft.baseUrl.trim(),
+                draft.apiKey.trim(),
+                false,
+                undefined,
+                undefined,
+                { apiFormat },
+              );
       const modelIds = [
         ...new Set(
           list
@@ -245,17 +269,31 @@ export function ConnectionDrawer({
             .filter(Boolean),
         ),
       ];
-      if (!modelIds.length) {
+      if (modelIds.length) {
+        setModels(modelIds);
+        const next = {
+          ...draft,
+          model: defaultConnectionModel(tool, modelIds, draft.model),
+        };
+        setDraft(next);
+        if (tool === "gemini") {
+          const changed =
+            !provider ||
+            !provider.settingsConfig.modelCatalog ||
+            JSON.stringify(modelIds) !==
+              JSON.stringify(modelNames(provider, tool));
+          setCatalogChanged(changed);
+          setDirty(dirty || changed || defaultChanged(next));
+        } else if (next.model !== draft.model) {
+          setDirty(true);
+        }
+      }
+      if (!modelIds.length)
         setError(
           tool === "gemini"
             ? "服务未返回可用模型，请检查密钥、分组权限和服务地址后重试。"
             : "服务未返回可用模型，请检查分组权限或填写准确的模型 ID。",
         );
-        return;
-      }
-      setModels(modelIds);
-      const model = defaultConnectionModel(tool, modelIds, draft.model);
-      if (model !== draft.model) set("model", model);
     } catch (e) {
       setError(connectionError(e, [draft.apiKey, draft.apiKey.trim()]));
     } finally {
@@ -296,10 +334,29 @@ export function ConnectionDrawer({
         context,
         contextBase.current,
       );
-      if (tool === "dsh") {
+      if (tool === "dsh" && defaultChanged(draft)) {
+        if (
+          readConnection(latest, tool).model !==
+          readConnection(provider, tool).model
+        )
+          throw new Error("默认模型已变化，请关闭抽屉并刷新后重试。");
         if (!configured.settingsConfig.models?.[draft.model])
           throw new Error("请选择此连接中的可用模型。");
         configured.settingsConfig.defaultModel = draft.model;
+      }
+      if (tool === "gemini" && (defaultChanged(draft) || catalogChanged)) {
+        if (
+          readConnection(latest, tool).model !==
+            readConnection(provider, tool).model ||
+          JSON.stringify(modelNames(latest, tool)) !==
+            JSON.stringify(modelNames(provider, tool)) ||
+          JSON.stringify(latest.meta.osirBinding.reference) !==
+            JSON.stringify(provider.meta?.osirBinding?.reference)
+        )
+          throw new Error("连接已变化，请关闭抽屉并刷新后重试。");
+        if (!models.includes(draft.model))
+          throw new Error("请选择此连接中的可用模型。");
+        setGeminiModels(configured, models, draft.model);
       }
       const confirmed = await providersApi.update(
         configured,
@@ -369,6 +426,7 @@ export function ConnectionDrawer({
         provider && editBase
           ? { ...provider, settingsConfig: editBase }
           : provider,
+        tool === "gemini" ? models : undefined,
       );
       const configured = applyConnectionContext(
         result,
@@ -382,6 +440,7 @@ export function ConnectionDrawer({
             tool,
             undefined,
             editBase ? { base: editBase, onConflict: "refuse" } : undefined,
+            savedRowOnly ? provider : undefined,
           )
         : await providersApi.add(configured, tool, false);
       if (!saved) throw new Error("保存未确认完成，请先检查供应商列表再重试。");
@@ -699,7 +758,7 @@ export function ConnectionDrawer({
                 busy={busy}
                 onBusy={reportBusy}
               />
-              {tool === "dsh" && (
+              {(tool === "dsh" || tool === "gemini") && (
                 <label>
                   默认模型
                   <select
@@ -707,15 +766,25 @@ export function ConnectionDrawer({
                     disabled={busy || preview}
                     onChange={(event) => set("model", event.target.value)}
                   >
-                    {Object.keys(provider.settingsConfig.models ?? {}).map(
-                      (id) => (
-                        <option key={id} value={id}>
-                          {id}
-                        </option>
-                      ),
-                    )}
+                    {(tool === "gemini"
+                      ? models
+                      : Object.keys(provider.settingsConfig.models ?? {})
+                    ).map((id) => (
+                      <option key={id} value={id}>
+                        {id}
+                      </option>
+                    ))}
                   </select>
                 </label>
+              )}
+              {tool === "gemini" && (
+                <button
+                  type="button"
+                  disabled={busy || preview}
+                  onClick={() => void fetchModels()}
+                >
+                  获取可用模型
+                </button>
               )}
               {contextFields(busy || preview)}
               {tool === "opencode" &&
@@ -733,7 +802,16 @@ export function ConnectionDrawer({
                       setDirty(false);
                       setContext(contextBase.current);
                       setAccountDirty(false);
-                      setDraft((value) => ({ ...value, name: provider.name }));
+                      setCatalogChanged(false);
+                      if (tool === "gemini")
+                        setModels(modelNames(provider, tool));
+                      setDraft((value) => ({
+                        ...value,
+                        name: provider.name,
+                        model: readConnection(provider, tool).model,
+                        hideAggregationName:
+                          provider.meta?.hideAggregationName ?? true,
+                      }));
                       setError("");
                       setReplacingKey(true);
                     })
@@ -755,6 +833,8 @@ export function ConnectionDrawer({
                     !draft.name.trim() ||
                     (draft.name.trim() === provider.name &&
                       !aggregationChanged(draft) &&
+                      !defaultChanged(draft) &&
+                      !catalogChanged &&
                       !contextDirty)
                   }
                 >

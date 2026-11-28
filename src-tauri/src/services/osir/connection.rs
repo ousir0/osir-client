@@ -128,26 +128,43 @@ impl TrustedKeyReplacement {
                     selected.settings_config["modelCatalog"]["models"].clone(),
                 );
             }
-            AppType::Claude | AppType::Gemini => {
+            AppType::Claude => {
                 let env = row.settings_config["env"]
                     .as_object_mut()
                     .ok_or("原连接配置无效")?;
-                let fields: &[&str] = if matches!(app, AppType::Claude) {
-                    &[
-                        "ANTHROPIC_MODEL",
-                        "ANTHROPIC_DEFAULT_HAIKU_MODEL",
-                        "ANTHROPIC_DEFAULT_SONNET_MODEL",
-                        "ANTHROPIC_DEFAULT_OPUS_MODEL",
-                        "CLAUDE_CODE_SUBAGENT_MODEL",
-                    ]
-                } else {
-                    &["GEMINI_MODEL"]
-                };
+                let fields = [
+                    "ANTHROPIC_MODEL",
+                    "ANTHROPIC_DEFAULT_HAIKU_MODEL",
+                    "ANTHROPIC_DEFAULT_SONNET_MODEL",
+                    "ANTHROPIC_DEFAULT_OPUS_MODEL",
+                    "CLAUDE_CODE_SUBAGENT_MODEL",
+                ];
                 for (index, field) in fields.iter().enumerate() {
                     if index == 0 || env.contains_key(*field) {
                         env.insert((*field).into(), json!(self.request.model));
                     }
                 }
+            }
+            AppType::Gemini => {
+                row.settings_config["env"]
+                    .as_object_mut()
+                    .ok_or("原连接配置无效")?
+                    .remove("GEMINI_MODEL");
+                let config = &mut row.settings_config["config"];
+                if config.is_null() {
+                    *config = json!({});
+                }
+                let model = config
+                    .as_object_mut()
+                    .ok_or("原连接配置无效")?
+                    .entry("model")
+                    .or_insert_with(|| json!({}));
+                model
+                    .as_object_mut()
+                    .ok_or("原模型配置无效")?
+                    .insert("name".into(), json!(self.request.model));
+                row.settings_config["modelCatalog"] =
+                    selected.settings_config["modelCatalog"].clone();
             }
             AppType::ClaudeDesktop => {
                 row.settings_config["env"]["ANTHROPIC_MODEL"] = json!(self.request.model);
@@ -292,7 +309,11 @@ pub fn provider_row(request: &ConnectionRequest, id: String) -> Result<Provider,
         AppType::Claude | AppType::ClaudeDesktop => {
             json!({"env":{"ANTHROPIC_BASE_URL":origin,"ANTHROPIC_MODEL":model}})
         }
-        AppType::Gemini => json!({"env":{"GOOGLE_GEMINI_BASE_URL":origin,"GEMINI_MODEL":model}}),
+        AppType::Gemini => json!({
+            "env":{"GOOGLE_GEMINI_BASE_URL":origin},
+            "config":{"model":{"name":model}},
+            "modelCatalog":{"models":models.iter().map(|id| json!({"model":id})).collect::<Vec<_>>()},
+        }),
         AppType::Dsh => {
             let catalog: serde_json::Map<String, serde_json::Value> = models
                 .iter()
@@ -496,7 +517,11 @@ mod tests {
                 saved.settings_config["env"]["ANTHROPIC_DEFAULT_HAIKU_MODEL"] = json!("old-haiku");
                 saved.settings_config["env"]["CLAUDE_CODE_SUBAGENT_MODEL"] = json!("old-subagent");
             }
-            AppType::Gemini => saved.settings_config["env"]["USER_SETTING"] = json!("preserve"),
+            AppType::Gemini => {
+                saved.settings_config["env"]["USER_SETTING"] = json!("preserve");
+                saved.settings_config["env"]["GEMINI_MODEL"] = json!("legacy-default");
+                saved.settings_config["config"]["model"]["compressionThreshold"] = json!(0.5);
+            }
             AppType::ClaudeDesktop => {
                 saved.settings_config["env"]["USER_SETTING"] = json!("preserve")
             }
@@ -580,20 +605,26 @@ mod tests {
                         json!({"userLabel":"preserve","models":[{"model":"model-2"},{"model":"model-3"}]})
                     );
                 }
-                AppType::Claude | AppType::Gemini => {
+                AppType::Claude => {
                     let mut expected = saved.settings_config.clone();
-                    let fields: &[&str] = if matches!(app, AppType::Claude) {
-                        &[
-                            "ANTHROPIC_MODEL",
-                            "ANTHROPIC_DEFAULT_HAIKU_MODEL",
-                            "CLAUDE_CODE_SUBAGENT_MODEL",
-                        ]
-                    } else {
-                        &["GEMINI_MODEL"]
-                    };
-                    for field in fields {
-                        expected["env"][*field] = json!("model-2");
+                    for field in [
+                        "ANTHROPIC_MODEL",
+                        "ANTHROPIC_DEFAULT_HAIKU_MODEL",
+                        "CLAUDE_CODE_SUBAGENT_MODEL",
+                    ] {
+                        expected["env"][field] = json!("model-2");
                     }
+                    assert_eq!(updated.settings_config, expected);
+                }
+                AppType::Gemini => {
+                    let mut expected = saved.settings_config.clone();
+                    expected["env"]
+                        .as_object_mut()
+                        .unwrap()
+                        .remove("GEMINI_MODEL");
+                    expected["config"]["model"]["name"] = json!("model-2");
+                    expected["modelCatalog"]["models"] =
+                        json!([{"model":"model-2"},{"model":"model-3"}]);
                     assert_eq!(updated.settings_config, expected);
                 }
                 AppType::OpenCode => {
@@ -929,6 +960,13 @@ mod tests {
                     let mut expected = json!({"models":{"model-1":{"name":"model-1"},"model-2":{"name":"model-2"}}});
                     complete_opencode_image_capabilities(&mut expected, false);
                     assert_eq!(row.settings_config["models"], expected["models"]);
+                }
+                "gemini" => {
+                    assert_eq!(row.settings_config["config"]["model"]["name"], "model-1");
+                    assert_eq!(
+                        row.settings_config["modelCatalog"]["models"],
+                        json!([{"model":"model-1"},{"model":"model-2"}])
+                    );
                 }
                 _ => assert_eq!(
                     row.settings_config,

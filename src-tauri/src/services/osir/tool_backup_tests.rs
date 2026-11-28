@@ -159,6 +159,9 @@ fn failure_after_first_write_rolls_back_and_can_retry_with_fresh_preview() {
 fn mid_restore_external_edit_survives_rollback_and_leaves_durable_recovery() {
     let (_tmp, s) = fixture();
     let snap = s.create().unwrap();
+    for _ in 1..RETAINED_SNAPSHOTS {
+        s.create().unwrap();
+    }
     for path in &s.paths {
         fs::write(path, b"current").unwrap();
     }
@@ -175,10 +178,16 @@ fn mid_restore_external_edit_survives_rollback_and_leaves_durable_recovery() {
     assert_eq!(fs::read(&s.paths[0]).unwrap(), b"current");
     assert_eq!(fs::read(&s.paths[1]).unwrap(), b"external concurrent edit");
     assert!(s.list().unwrap().pending_recovery);
+    let safety_id = report.safety_snapshot_id.unwrap();
+    assert_eq!(s.list().unwrap().snapshots.len(), RETAINED_SNAPSHOTS + 1);
+    assert_eq!(s.before_write().unwrap_err(), BackupError::PendingRecovery);
+    assert!(s.payload(&s.load(&safety_id).unwrap()).is_ok());
     assert_eq!(s.recover().unwrap().status, RestoreStatus::RecoveryRequired);
     // Explicitly resolving the conflicting external edit permits safe recovery.
     fs::write(&s.paths[1], b"current").unwrap();
     assert_eq!(s.recover().unwrap().status, RestoreStatus::RolledBack);
+    assert_eq!(s.list().unwrap().snapshots.len(), RETAINED_SNAPSHOTS);
+    assert!(s.payload(&s.load(&safety_id).unwrap()).is_ok());
 }
 
 #[test]
@@ -213,24 +222,36 @@ fn symlinks_and_hardlinks_are_rejected_before_capture() {
 }
 
 #[test]
-fn automatic_snapshots_deduplicate_at_capacity_and_refuse_new_content() {
+fn automatic_snapshots_rotate_legacy_history_and_keep_new_baseline() {
     let (_tmp, s) = fixture();
-    let original = s.before_write().unwrap();
-    assert_eq!(s.before_write().unwrap().id, original.id);
-    // Fill the existing capacity with distinct, private, restorable snapshots.
-    for i in 1..MAX_SNAPSHOTS {
+    // Seed the history an installed client could already have before upgrading.
+    let mut old = Vec::new();
+    for i in 0..100 {
         fs::write(&s.paths[0], format!("fixture version {i}")).unwrap();
-        s.before_write().unwrap();
+        old.push(s.save(&s.capture().unwrap(), false).unwrap());
     }
-    assert_eq!(s.list().unwrap().snapshots.len(), MAX_SNAPSHOTS);
-    fs::write(&s.paths[0], b"fixture-secret").unwrap();
-    assert_eq!(s.before_write().unwrap().id, original.id);
+    assert_eq!(s.list().unwrap().snapshots.len(), 100);
     fs::write(&s.paths[0], b"new version at capacity").unwrap();
-    assert!(matches!(s.before_write(), Err(BackupError::LimitReached)));
+    let new = s.before_write().unwrap();
+    assert_eq!(s.before_write().unwrap().id, new.id);
     assert_eq!(fs::read(&s.paths[0]).unwrap(), b"new version at capacity");
-    // No rotation may silently remove a recovery source.
-    assert_eq!(s.list().unwrap().snapshots.len(), MAX_SNAPSHOTS);
-    assert!(s.payload(&original).is_ok());
+    let snapshots = s.list().unwrap().snapshots;
+    let expected: Vec<_> = std::iter::once(&new)
+        .chain(old.iter().rev().take(RETAINED_SNAPSHOTS - 1))
+        .map(|snapshot| snapshot.id.as_str())
+        .collect();
+    assert_eq!(
+        snapshots.iter().map(|s| s.id.as_str()).collect::<Vec<_>>(),
+        expected
+    );
+    assert!(!s.dir(&old[0].id).unwrap().exists());
+    for snapshot in snapshots {
+        assert!(s.payload(&snapshot).is_ok());
+    }
+
+    let manual = s.create().unwrap();
+    assert_eq!(s.list().unwrap().snapshots.len(), RETAINED_SNAPSHOTS);
+    assert!(s.payload(&manual).is_ok());
 }
 
 #[test]
@@ -331,6 +352,62 @@ impl Drop for IsolatedProviderHome {
             None => std::env::remove_var("CC_SWITCH_TEST_HOME"),
         }
     }
+}
+
+#[test]
+#[serial_test::serial]
+fn managed_provider_add_edit_and_delete_rotate_legacy_history() {
+    use crate::{
+        app_config::AppType,
+        services::{osir::managed::test_support::Fixture, ProviderService},
+    };
+    let home = IsolatedProviderHome::new();
+    let backups = ToolBackups::configured(Tool::Opencode);
+    let isolated_root = home.dir.path().canonicalize().unwrap();
+    assert!(backups.root.starts_with(&isolated_root));
+    assert!(backups.paths.iter().all(|p| p.starts_with(&isolated_root)));
+    for _ in 0..100 {
+        backups.save(&backups.capture().unwrap(), false).unwrap();
+    }
+    let app = AppType::OpenCode;
+    let grant = Fixture::new(
+        &app,
+        serde_json::json!({
+            "npm": "@ai-sdk/openai-compatible",
+            "options": {"baseURL": "https://api.osirclaw.com/v1"},
+            "models": {"fixture-a": {"name": "Fixture A"}},
+        }),
+        "synthetic-backup-key",
+    );
+    let state = crate::store::AppState::new(std::sync::Arc::new(
+        crate::database::Database::memory().unwrap(),
+    ));
+    let id = &grant.provider.id;
+    ProviderService::add(&state, app.clone(), grant.provider.clone(), true).unwrap();
+    let live = crate::opencode_config::get_providers().unwrap();
+    assert!(live[id]["models"].get("fixture-a").is_some());
+    assert_eq!(backups.list().unwrap().snapshots.len(), RETAINED_SNAPSHOTS);
+
+    let mut edited = state
+        .db
+        .get_provider_by_id(id, "opencode")
+        .unwrap()
+        .unwrap();
+    edited.settings_config["models"] = serde_json::json!({"fixture-b": {"name": "Fixture B"}});
+    ProviderService::update(&state, app.clone(), None, edited).unwrap();
+    let live = crate::opencode_config::get_providers().unwrap();
+    assert!(live[id]["models"].get("fixture-b").is_some());
+
+    ProviderService::delete(&state, app, id).unwrap();
+    assert!(!crate::opencode_config::get_providers()
+        .unwrap()
+        .contains_key(id));
+    assert!(state
+        .db
+        .get_provider_by_id(id, "opencode")
+        .unwrap()
+        .is_none());
+    assert_eq!(backups.list().unwrap().snapshots.len(), RETAINED_SNAPSHOTS);
 }
 
 #[test]

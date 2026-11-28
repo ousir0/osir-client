@@ -1902,6 +1902,7 @@ function OsirWorkbenchContent() {
           key={drawer.tool + ":" + (drawer.provider?.id || "new")}
           tool={drawer.tool}
           provider={drawer.provider}
+          savedRowOnly={allRows.some((row) => !!row.meta?.osirBinding)}
           onDelete={
             drawer.provider && desktop
               ? () => {

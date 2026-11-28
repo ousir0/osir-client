@@ -21,7 +21,7 @@ use std::{
 
 const MAX_FILE: u64 = 4 * 1024 * 1024;
 const MAX_META: u64 = 32768;
-const MAX_SNAPSHOTS: usize = 100;
+const RETAINED_SNAPSHOTS: usize = 5;
 #[path = "tool_backup_path.rs"]
 mod path_safety;
 #[cfg(windows)]
@@ -276,9 +276,6 @@ impl ToolBackups {
     fn save(&self, bytes: &[Option<Vec<u8>>], safety: bool) -> Result<Snapshot> {
         private_dir(&self.store.file("backups/osir-tool-config"))?;
         private_dir(&self.root)?;
-        if !safety && self.list_locked()?.snapshots.len() >= MAX_SNAPSHOTS {
-            return Err(BackupError::LimitReached);
-        }
         let s = Snapshot {
             id: uuid::Uuid::new_v4().to_string(),
             tool: self.tool,
@@ -293,6 +290,7 @@ impl ToolBackups {
                 private_write(&dir.join(format!("{i}.bin")), b)?;
             }
         }
+        self.payload(&s)?;
         // A manifest is the publication marker. Incomplete snapshots are not listed.
         json_write(&dir.join("manifest.json"), &s)?;
         Ok(s)
@@ -318,7 +316,12 @@ impl ToolBackups {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
             Err(_) => return Err(BackupError::Storage),
         }
-        snapshots.sort_by(|a, b| b.created_at.cmp(&a.created_at));
+        snapshots.sort_by_cached_key(|s| {
+            std::cmp::Reverse((
+                chrono::DateTime::parse_from_rfc3339(&s.created_at).ok(),
+                s.id.clone(),
+            ))
+        });
         Ok(BackupState {
             snapshots,
             pending_recovery: read(&self.journal_path(), MAX_META, true)?.is_some(),
@@ -328,12 +331,70 @@ impl ToolBackups {
         let _g = engine::lock_app(self.tool.id());
         self.list_locked()
     }
+    fn rotate(&self, keep_id: &str) {
+        // Call with the tool lock held after saving a verified replacement or
+        // completing recovery. Housekeeping failures must not block live writes.
+        let state = match self.list_locked() {
+            Ok(state) => state,
+            Err(error) => {
+                log::warn!(
+                    "Could not list {} snapshots for rotation: {error:?}",
+                    self.tool.id()
+                );
+                return;
+            }
+        };
+        if state.pending_recovery {
+            return;
+        }
+        for snapshot in state
+            .snapshots
+            .iter()
+            .filter(|s| s.id != keep_id)
+            .skip(RETAINED_SNAPSHOTS - 1)
+        {
+            if let Err(error) = self.remove_snapshot(snapshot) {
+                log::warn!(
+                    "Could not rotate {} configuration snapshot: {error:?}",
+                    self.tool.id()
+                );
+            }
+        }
+    }
+    fn remove_snapshot(&self, snapshot: &Snapshot) -> Result<()> {
+        let dir = self.dir(&snapshot.id)?;
+        private_dir(&dir)?;
+        let manifest = dir.join("manifest.json");
+        let payloads: Vec<_> = (0..snapshot.files.len())
+            .map(|i| dir.join(format!("{i}.bin")))
+            .collect();
+        for entry in fs::read_dir(&dir).map_err(|_| BackupError::Storage)? {
+            let entry = entry.map_err(|_| BackupError::Storage)?;
+            let path = entry.path();
+            if (path != manifest && !payloads.contains(&path))
+                || !entry
+                    .file_type()
+                    .map_err(|_| BackupError::Storage)?
+                    .is_file()
+            {
+                return Err(BackupError::UnsafePath);
+            }
+            safe_path(&path)?;
+        }
+        for path in payloads.iter().chain(std::iter::once(&manifest)) {
+            remove(path)?;
+        }
+        fs::remove_dir(dir).map_err(|_| BackupError::Storage)
+    }
     pub fn create(&self) -> Result<Snapshot> {
         let _g = engine::lock_app(self.tool.id());
         self.ready()?;
+        self.list_locked()?;
         let bytes = self.capture()?;
         self.check(&self.infos(&bytes))?;
-        self.save(&bytes, false)
+        let snapshot = self.save(&bytes, false)?;
+        self.rotate(&snapshot.id);
+        Ok(snapshot)
     }
     /// Native pre-write boundary only. Caller holds the tool switch lock; this
     /// takes only the engine lock and releases it before the live writer starts.
@@ -345,18 +406,24 @@ impl ToolBackups {
         let bytes = self.capture()?;
         let files = self.infos(&bytes);
         let snapshots = self.list_locked()?.snapshots;
-        // Reuse any intact identical snapshot, including at the capacity limit.
-        // A manifest alone is not a usable backup: verify its private payload.
-        if let Some(snapshot) = snapshots.iter().find(|s| s.files == files) {
+        // Reuse one of the retained snapshots. Older matches get a fresh copy
+        // so today's baseline stays available when the history rotates.
+        if let Some(snapshot) = snapshots
+            .iter()
+            .take(RETAINED_SNAPSHOTS)
+            .find(|s| s.files == files)
+        {
             private_dir(&self.store.file("backups/osir-tool-config"))?;
             private_dir(&self.root)?;
             private_dir(&self.dir(&snapshot.id)?)?;
             self.payload(snapshot)?;
+            self.rotate(&snapshot.id);
             self.check(&files)?;
             return Ok(snapshot.clone());
         }
         self.check(&files)?;
         let snapshot = self.save(&bytes, false)?;
+        self.rotate(&snapshot.id);
         // External edits during backup publication must refuse the live write.
         self.check(&files)?;
         Ok(snapshot)
@@ -483,6 +550,7 @@ impl ToolBackups {
             return self.rollback(&journal);
         }
         let status = if remove(&self.journal_path()).is_ok() {
+            self.rotate(&safety.id);
             RestoreStatus::Restored
         } else {
             RestoreStatus::RecoveryRequired
@@ -541,6 +609,9 @@ impl ToolBackups {
                 .iter()
                 .map(|p| p.to_string_lossy().into_owned())
                 .collect();
+        }
+        if conflicts.is_empty() {
+            self.rotate(&safety.id);
         }
         Ok(report(
             if conflicts.is_empty() {

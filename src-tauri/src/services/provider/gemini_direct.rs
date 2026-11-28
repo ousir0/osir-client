@@ -130,10 +130,7 @@ pub(crate) fn run_with_edits(
         edits,
         key_fields: projection.map(GeminiProjection::env_patch),
     };
-    let settings = SettingsWrite {
-        edits,
-        key_fields: projection.map(GeminiProjection::settings_patch),
-    };
+    let settings = SettingsWrite { edits, projection };
     let mut changes: Vec<FileChange<'_>> = Vec::new();
     if projection.is_some() || edits.is_some_and(GeminiEdits::touches_env) {
         changes.push(FileChange {

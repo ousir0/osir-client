@@ -6923,7 +6923,17 @@ impl ProviderService {
             if !live_config_managed {
                 return Ok(true);
             }
-            write_live_for_state(state, &app_type, &provider)?;
+            let written = write_live_for_state(state, &app_type, &provider);
+            if app_type == AppType::OpenCode {
+                return Self::keep_row_if_written(
+                    state,
+                    &app_type,
+                    &provider.id,
+                    existing_provider.as_ref(),
+                    written,
+                );
+            }
+            written?;
             return Ok(true);
         }
 

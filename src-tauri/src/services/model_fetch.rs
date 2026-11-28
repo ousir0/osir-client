@@ -30,6 +30,26 @@ pub struct FetchedModel {
 struct ModelsResponse {
     data: Option<Vec<ModelEntry>>,
     models: Option<serde_json::Value>,
+    #[serde(rename = "nextPageToken")]
+    next_page_token: Option<serde_json::Value>,
+}
+
+impl ModelsResponse {
+    fn into_models(self) -> Vec<FetchedModel> {
+        if let Some(data) = self.data {
+            data.into_iter()
+                .map(|m| FetchedModel {
+                    id: m.id,
+                    owned_by: m.owned_by,
+                })
+                .collect()
+        } else {
+            catalog_model_ids(self.models)
+                .into_iter()
+                .map(|id| FetchedModel { id, owned_by: None })
+                .collect()
+        }
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -62,6 +82,7 @@ fn catalog_model_ids(models: Option<serde_json::Value>) -> Vec<String> {
 }
 
 const FETCH_TIMEOUT_SECS: u64 = 15;
+const MAX_GEMINI_MODEL_PAGES: usize = 20;
 const MAX_REQUEST_HEADERS: usize = 64;
 const MAX_HEADER_NAME_BYTES: usize = 256;
 const MAX_HEADER_VALUE_BYTES: usize = 16 * 1024;
@@ -95,10 +116,8 @@ pub async fn fetch_models(
     api_format: Option<&str>,
     request_headers: Option<&BTreeMap<String, String>>,
 ) -> Result<Vec<FetchedModel>, String> {
-    let candidates = if api_format == Some("google-generative-ai")
-        && models_url_override.is_none()
-        && !is_full_url
-    {
+    let gemini = api_format == Some("google-generative-ai");
+    let candidates = if gemini && models_url_override.is_none() && !is_full_url {
         let base = base_url.trim_end_matches('/');
         let base = base
             .strip_suffix("/v1beta")
@@ -135,26 +154,47 @@ pub async fn fetch_models(
         let status = response.status();
 
         if status.is_success() {
-            let resp: ModelsResponse = response
+            let mut resp: ModelsResponse = response
                 .json()
                 .await
                 .map_err(|e| format!("Failed to parse response: {e}"))?;
 
-            let mut models: Vec<FetchedModel> = if let Some(data) = resp.data {
-                data.into_iter()
-                    .map(|m| FetchedModel {
-                        id: m.id,
-                        owned_by: m.owned_by,
-                    })
-                    .collect()
-            } else {
-                catalog_model_ids(resp.models)
-                    .into_iter()
-                    .map(|id| FetchedModel { id, owned_by: None })
-                    .collect()
-            };
-
+            let mut models = Vec::new();
+            let mut seen = std::collections::HashSet::new();
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(FETCH_TIMEOUT_SECS);
+            loop {
+                let next = gemini
+                    .then(|| resp.next_page_token.take())
+                    .flatten()
+                    .and_then(|value| value.as_str().filter(|s| !s.is_empty()).map(str::to_owned));
+                models.extend(resp.into_models());
+                let Some(token) = next else { break };
+                if token.len() > 4096
+                    || seen.len() >= MAX_GEMINI_MODEL_PAGES - 1
+                    || !seen.insert(token.clone())
+                {
+                    return Err("Gemini 模型目录未能完整读取，请稍后重试。".into());
+                }
+                let next_request = async {
+                    crate::proxy::http_client::get_for_url(url)
+                        .get(url)
+                        .query(&[("pageToken", token)])
+                        .headers(headers.clone())
+                        .send()
+                        .await?
+                        .error_for_status()?
+                        .json()
+                        .await
+                };
+                resp = tokio::time::timeout_at(deadline, next_request)
+                    .await
+                    .map_err(|_| "Gemini 模型目录读取超时，请重试。")?
+                    .map_err(|_| "Gemini 模型目录未能完整读取，请稍后重试。")?;
+            }
             models.sort_by(|a, b| a.id.cmp(&b.id));
+            if gemini {
+                models.dedup_by(|a, b| a.id == b.id);
+            }
             return Ok(models);
         }
 
@@ -363,6 +403,55 @@ fn ends_with_version_segment(url: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn gemini_catalog_follows_opaque_page_tokens_and_deduplicates() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let origin = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            for (expected, body) in [
+                (
+                    "GET /v1beta/models HTTP/1.1",
+                    r#"{"models":[{"name":"models/one"}],"nextPageToken":"p &2"}"#,
+                ),
+                (
+                    "GET /v1beta/models?pageToken=p+%262 HTTP/1.1",
+                    r#"{"models":[{"name":"models/one"},{"name":"models/two"}]}"#,
+                ),
+            ] {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let mut request = Vec::new();
+                while !request.ends_with(b"\r\n\r\n") {
+                    request.push(socket.read_u8().await.unwrap());
+                }
+                assert_eq!(
+                    String::from_utf8(request).unwrap().lines().next(),
+                    Some(expected)
+                );
+                socket.write_all(format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                ).as_bytes()).await.unwrap();
+            }
+        });
+        let models = fetch_models(
+            &origin,
+            "fixture-key",
+            false,
+            None,
+            None,
+            Some("google-generative-ai"),
+            None,
+        )
+        .await
+        .unwrap();
+        server.await.unwrap();
+        assert_eq!(
+            models.into_iter().map(|model| model.id).collect::<Vec<_>>(),
+            ["one", "two"]
+        );
+    }
 
     #[test]
     fn model_fetch_headers_follow_pi_api_format() {

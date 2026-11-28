@@ -255,6 +255,29 @@ pub fn json_to_env(settings: &Value) -> Result<HashMap<String, String>, AppError
     Ok(env_map)
 }
 
+pub(crate) fn valid_model_id(id: &str) -> bool {
+    !id.is_empty() && id.len() <= 256 && id == id.trim() && !id.chars().any(char::is_control)
+}
+
+pub(crate) fn catalog_models(catalog: &Value) -> Option<Vec<&str>> {
+    if catalog.as_object()?.len() != 1 {
+        return None;
+    }
+    let entries = catalog.get("models")?.as_array()?;
+    if entries.is_empty() || entries.len() > 1000 {
+        return None;
+    }
+    entries
+        .iter()
+        .map(|entry| {
+            if entry.as_object()?.len() != 1 {
+                return None;
+            }
+            entry.get("model")?.as_str().filter(|id| valid_model_id(id))
+        })
+        .collect()
+}
+
 /// 验证 Gemini 配置的基本结构
 ///
 /// 此函数只验证配置的基本格式，不强制要求 GEMINI_API_KEY。

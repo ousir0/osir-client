@@ -309,11 +309,9 @@ export function readConnection(
         ? d.model || ""
         : app === "opencode" || app === "dsh"
           ? c.defaultModel || Object.keys(c.models || {})[0] || ""
-          : c.env?.[
-              app === "claude" || app === "claude-desktop"
-                ? "ANTHROPIC_MODEL"
-                : "GEMINI_MODEL"
-            ] || "",
+          : app === "gemini"
+            ? c.env?.GEMINI_MODEL || c.config?.model?.name || ""
+            : c.env?.ANTHROPIC_MODEL || "",
     ),
     protocol:
       (app === "dsh"
@@ -373,6 +371,7 @@ export function buildConnection(
   app: ConnectionToolId,
   input: ConnectionDraft,
   previous?: Provider,
+  catalog?: readonly string[],
 ): Provider {
   const name = input.name.trim(),
     model = input.model.trim(),
@@ -497,14 +496,14 @@ export function buildConnection(
     } else {
       c.env.GOOGLE_GEMINI_BASE_URL = baseUrl;
       c.env.GEMINI_API_KEY = apiKey;
-      c.env.GEMINI_MODEL = model;
+      setGeminiModels(p, catalog ?? modelNames(p, "gemini"), model);
     }
   }
   return p;
 }
 export function modelNames(p: Provider, app: ConnectionToolId): string[] {
   const list =
-    app === "codex"
+    app === "codex" || app === "gemini"
       ? p.settingsConfig.modelCatalog?.models?.map(
           (x: { model: string }) => x.model,
         )
@@ -528,6 +527,29 @@ export function modelNames(p: Provider, app: ConnectionToolId): string[] {
   } catch {
     return list || [];
   }
+}
+
+export function setGeminiModels(
+  provider: Provider,
+  models: readonly string[],
+  defaultModel: string,
+) {
+  const c = provider.settingsConfig;
+  const ids = [...new Set([...models, defaultModel].filter(Boolean))];
+  if (
+    !defaultModel ||
+    ids.length > 1000 ||
+    ids.some(
+      (id) =>
+        id !== id.trim() ||
+        new TextEncoder().encode(id).length > 256 ||
+        /[\u0000-\u001f\u007f-\u009f]/.test(id),
+    )
+  )
+    throw new Error("模型目录包含无效的模型 ID，请重新获取后重试。");
+  delete c.env?.GEMINI_MODEL;
+  c.config = { ...c.config, model: { ...c.config?.model, name: defaultModel } };
+  c.modelCatalog = { models: ids.map((model) => ({ model })) };
 }
 
 /** Model selection is the published Codex catalog, not a second routing engine. */
