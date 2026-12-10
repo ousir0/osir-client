@@ -565,8 +565,8 @@ mod tests {
             (
                 AppType::Agy,
                 KeyTool::AntigravityCli,
-                json!({"options":{"baseURL":"https://api.osirclaw.com/v1"},"config":{"model":{"name":"a"}}}),
-                json!({"options":{"baseURL":"https://api.osirclaw.com/v1"},"config":{"model":{"name":"b"}},"modelCatalog":{"models":[{"model":"a"},{"model":"b"}]}}),
+                json!({"env":{"GOOGLE_GEMINI_BASE_URL":"https://api.osirclaw.com"},"config":{"model":{"name":"a"}},"modelCatalog":{"models":[{"model":"a"},{"model":"b"}]}}),
+                json!({"env":{"GOOGLE_GEMINI_BASE_URL":"https://api.osirclaw.com"},"config":{"model":{"name":"b"}},"modelCatalog":{"models":[{"model":"a"},{"model":"b"}]}}),
             ),
             (
                 AppType::OpenCode,
@@ -595,7 +595,8 @@ mod tests {
             saved.settings_config = before;
             let mut incoming = saved.clone();
             incoming.settings_config = after;
-            let updated = recheck_update(&app, &saved.id, Some(&saved), None, incoming).unwrap();
+            let updated = recheck_update(&app, &saved.id, Some(&saved), None, incoming)
+                .unwrap_or_else(|error| panic!("{app:?} model edit failed: {error}"));
             assert_eq!(
                 updated.meta.as_ref().unwrap().osir_binding,
                 saved.meta.as_ref().unwrap().osir_binding
