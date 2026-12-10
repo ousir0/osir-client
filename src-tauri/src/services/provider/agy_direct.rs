@@ -1,12 +1,163 @@
-//! Antigravity CLI 的卡片只用来打开终端，没有「启用」：官方卡按会话传 `--model`，第三方
-//! Key 不进任何文件，只在 CC Switch 打开的终端里经环境变量传给 agy（见 `agy_config` 模块说明）。
+//! Antigravity CLI 供应商只作用于客户端启动的会话。旧 Gemini 卡继续使用私有配置目录。
 
+use crate::app_config::AppType;
 use serde_json::{json, Value};
 
 use crate::agy_config;
 use crate::database::Database;
 use crate::error::AppError;
 use crate::provider::Provider;
+
+pub(crate) const GATEWAY_ENV: &[&str] = &[
+    "AGY_LLM_GATEWAY_URL",
+    "AGY_LLM_GATEWAY_API_KEY",
+    "AGY_LLM_GATEWAY_WIRE_PROTOCOL",
+    "AGY_LLM_GATEWAY_MODELS",
+    "AGY_LLM_GATEWAY_TIER_PRO",
+    "AGY_LLM_GATEWAY_TIER_FLASH",
+    "AGY_LLM_GATEWAY_TIER_FLASH_LITE",
+    "AGY_LLM_GATEWAY_HEADERS",
+    "AGY_LLM_GATEWAY_EXTRA_MODELS",
+    "AGY_LLM_GATEWAY_PROXY_URL",
+    "AGY_LLM_GATEWAY_CA_CERT",
+    "AGY_LLM_GATEWAY_CLIENT_CERT",
+    "AGY_LLM_GATEWAY_CLIENT_KEY",
+    "GEMINI_API_KEY",
+    "GOOGLE_API_KEY",
+    "GOOGLE_GEMINI_BASE_URL",
+    "GEMINI_MODEL",
+];
+
+pub(crate) fn valid_gateway_model(id: &str) -> bool {
+    crate::gemini_config::valid_model_id(id)
+        && !id.contains([',', '"', '\\'])
+        && crate::services::osir::connection::desktop_conversation_model(id)
+}
+
+fn invalid_gateway() -> AppError {
+    AppError::InvalidInput("Antigravity CLI 连接配置无效，请检查服务地址、密钥和默认模型".into())
+}
+
+fn uses_gateway(provider: &Provider) -> bool {
+    provider.meta.as_ref().is_some_and(|meta| {
+        meta.osir_binding.is_some() || meta.api_format.as_deref() == Some("openai_chat")
+    })
+}
+
+pub(crate) fn gateway_models(settings: &Value) -> Result<(&str, Vec<&str>), AppError> {
+    let selected = settings
+        .pointer("/env/GEMINI_MODEL")
+        .or_else(|| settings.pointer("/config/model/name"))
+        .and_then(Value::as_str)
+        .filter(|model| valid_gateway_model(model))
+        .ok_or_else(invalid_gateway)?;
+    let mut models = match settings.get("modelCatalog") {
+        Some(catalog) => {
+            crate::gemini_config::catalog_models(catalog).ok_or_else(invalid_gateway)?
+        }
+        None => vec![selected],
+    };
+    if !models.contains(&selected) || !models.iter().all(|model| valid_gateway_model(model)) {
+        return Err(invalid_gateway());
+    }
+    let mut seen = std::collections::HashSet::new();
+    models.retain(|model| seen.insert(*model));
+    Ok((selected, models))
+}
+
+fn gateway_credentials(settings: &Value) -> Result<(&str, &str), AppError> {
+    let url = settings
+        .pointer("/options/baseURL")
+        .and_then(Value::as_str)
+        .filter(|url| {
+            *url == url.trim() && !url.contains(['"', '\\']) && !url.chars().any(char::is_control)
+        })
+        .ok_or_else(invalid_gateway)?;
+    let parsed = reqwest::Url::parse(url).map_err(|_| invalid_gateway())?;
+    if !matches!(parsed.scheme(), "https" | "http")
+        || parsed.host().is_none()
+        || !parsed.username().is_empty()
+        || parsed.password().is_some()
+        || parsed.query().is_some()
+        || parsed.fragment().is_some()
+    {
+        return Err(invalid_gateway());
+    }
+    let key = settings
+        .pointer("/options/apiKey")
+        .and_then(Value::as_str)
+        .filter(|key| !key.is_empty() && *key == key.trim() && !key.chars().any(char::is_control))
+        .ok_or_else(invalid_gateway)?;
+    Ok((url, key))
+}
+
+pub(crate) fn validate(provider: &Provider) -> Result<(), AppError> {
+    if uses_gateway(provider) {
+        gateway_models(&provider.settings_config)?;
+        if provider
+            .meta
+            .as_ref()
+            .is_some_and(|meta| meta.osir_binding.is_some())
+        {
+            crate::services::osir::managed::validate_managed_provider_shape(
+                &AppType::Agy,
+                provider,
+            )?;
+        } else {
+            gateway_credentials(&provider.settings_config)?;
+        }
+    } else {
+        crate::gemini_config::validate_gemini_settings(&provider.settings_config)?;
+    }
+    Ok(())
+}
+
+pub(crate) fn gateway_launch(
+    provider: &Provider,
+) -> Result<Option<agy_config::AgyLaunch>, AppError> {
+    if !uses_gateway(provider) {
+        return Ok(None);
+    }
+    let (model, models) = gateway_models(&provider.settings_config)?;
+    let row = crate::services::osir::managed::resolve_provider(&AppType::Agy, provider).map_err(
+        |_| {
+            AppError::InvalidInput("无法读取 Antigravity CLI 的连接密钥，请重新选择账户密钥".into())
+        },
+    )?;
+    let (url, key) = gateway_credentials(&row.settings_config)?;
+    let configured = [
+        Some(url.to_owned()),
+        Some(key.to_owned()),
+        Some("openai".into()),
+        Some(models.join(",")),
+        Some(model.to_owned()),
+        Some(model.to_owned()),
+        Some(model.to_owned()),
+    ];
+    Ok(Some(agy_config::AgyLaunch {
+        gemini_dir: None,
+        model: Some(model.into()),
+        env: GATEWAY_ENV
+            .iter()
+            .copied()
+            .zip(configured.into_iter().chain(std::iter::repeat(None)))
+            .collect(),
+    }))
+}
+
+pub(crate) fn check_selection(provider: &Provider) -> Result<(), AppError> {
+    if gateway_launch(provider)?.is_none() {
+        let settings = live_settings(provider)?;
+        if !settings
+            .pointer("/env/GEMINI_API_KEY")
+            .and_then(Value::as_str)
+            .is_some_and(|key| !key.trim().is_empty())
+        {
+            return Err(invalid_gateway());
+        }
+    }
+    Ok(())
+}
 
 pub(crate) fn is_official(provider: &Provider) -> bool {
     // Provider names are user editable and must never silently select OAuth.
@@ -75,6 +226,9 @@ fn live_settings(provider: &Provider) -> Result<Value, AppError> {
 
 /// 在终端里启动这张卡要用的参数；Key 卡会先建好它的私有目录。
 pub(crate) fn terminal_launch(provider: &Provider) -> Result<agy_config::AgyLaunch, AppError> {
+    if let Some(launch) = gateway_launch(provider)? {
+        return Ok(launch);
+    }
     let settings = live_settings(provider)?;
     agy_config::prepare_launch(&provider.id, &settings)
 }

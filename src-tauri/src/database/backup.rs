@@ -1309,6 +1309,61 @@ mod tests {
 
     #[test]
     #[serial]
+    fn schema31_startup_preserves_configuration_and_retains_original_backup() -> Result<(), AppError>
+    {
+        let _home = TestHomeGuard::new();
+        let path = crate::config::get_database_path();
+        Database::create_database_directory(path.parent().unwrap())?;
+        {
+            let conn = Connection::open(&path)?;
+            conn.execute_batch(include_str!("upstream_v31_schema.sql"))?;
+            Database::create_osir_model_credentials_table(&conn)?;
+            conn.execute_batch(
+                "INSERT INTO providers(id,app_type,name,settings_config,is_current)
+                 VALUES('fixture','agy','Fixture','{}',1);
+                 INSERT INTO osir_model_credentials VALUES('fixture','fixture',X'010203');",
+            )?;
+        }
+        let db = Database::init()?;
+        let backups = Database::list_backups()?;
+        assert_eq!(backups.len(), 1);
+        let original = Connection::open_with_flags(
+            path.parent()
+                .unwrap()
+                .join("backups")
+                .join(&backups[0].filename),
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+        )?;
+        assert_eq!(Database::get_user_version(&original)?, 31);
+        let live = super::super::lock_conn!(db.conn);
+        for conn in [&original, &live] {
+            let current: bool = conn.query_row(
+                "SELECT is_current FROM providers WHERE id='fixture' AND app_type='agy'",
+                [],
+                |row| row.get(0),
+            )?;
+            assert!(current);
+            let payload: Vec<u8> = conn.query_row(
+                "SELECT payload FROM osir_model_credentials WHERE account='fixture'",
+                [],
+                |row| row.get(0),
+            )?;
+            assert_eq!(payload, [1, 2, 3]);
+        }
+        let revision = |conn: &Connection| {
+            conn.query_row(
+                "SELECT COUNT(*) FROM settings WHERE key='osir_schema_revision'",
+                [],
+                |row| row.get::<_, i64>(0),
+            )
+        };
+        assert_eq!(revision(&original)?, 0);
+        assert_eq!(revision(&live)?, 1);
+        Ok(())
+    }
+
+    #[test]
+    #[serial]
     fn schema26_backup_failure_does_not_modify_original_schema() -> Result<(), AppError> {
         let _home = TestHomeGuard::new();
         let path = crate::config::get_database_path();
@@ -1353,7 +1408,10 @@ mod tests {
             import(&sql)?;
             {
                 let conn = super::super::lock_conn!(target.conn);
-                assert_eq!(Database::get_user_version(&conn)?, 26);
+                assert_eq!(
+                    Database::get_user_version(&conn)?,
+                    crate::database::SCHEMA_VERSION
+                );
                 assert!(Database::table_exists(&conn, "osir_model_credentials")?);
                 let flags: (i64, i64) = conn.query_row(
                     "SELECT enabled_copilot, enabled_workbuddy FROM mcp_servers WHERE id='fixture'",
@@ -1362,10 +1420,16 @@ mod tests {
                 )?;
                 assert_eq!(flags, (1, 1));
             }
-            let future = format!("{sql}\nPRAGMA user_version=27;");
+            let future = format!(
+                "{sql}\nPRAGMA user_version={};",
+                crate::database::SCHEMA_VERSION + 1
+            );
             assert!(import(&future).is_err());
             let conn = super::super::lock_conn!(target.conn);
-            assert_eq!(Database::get_user_version(&conn)?, 26);
+            assert_eq!(
+                Database::get_user_version(&conn)?,
+                crate::database::SCHEMA_VERSION
+            );
             let name: String =
                 conn.query_row("SELECT name FROM providers WHERE id='fixture'", [], |row| {
                     row.get(0)

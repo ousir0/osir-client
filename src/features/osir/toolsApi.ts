@@ -6,7 +6,7 @@ import { TOOL_IDS, TOOL_NAMES, type ToolId } from "./providerConfig";
 
 export type SupportedToolId = ToolName | "workbuddy" | "claude-desktop";
 export type ManagedToolId = Exclude<SupportedToolId, ToolId>;
-// Keep lifecycle-only tools separate from the four OSIR provider integrations.
+// Tools with provider pages also appear in the local installation list.
 export const LOCAL_TOOL_CATALOG: Record<
   SupportedToolId,
   { name: string; description: string; desktop?: boolean }
@@ -41,7 +41,7 @@ export const LOCAL_TOOL_CATALOG: Record<
   pi: { name: "Pi", description: "本机安装与更新管理" },
   mcode: { name: "MiniMax Code", description: "本机安装与更新管理" },
   kimi: { name: "Kimi Code", description: "本机安装与更新管理" },
-  agy: { name: "Antigravity CLI", description: "本机安装与更新管理" },
+  agy: { name: TOOL_NAMES.agy, description: "供应商切换、默认模型与本机会话" },
   omp: { name: "Oh My Pi", description: "本机安装与更新管理" },
   workbuddy: {
     name: "WorkBuddy",

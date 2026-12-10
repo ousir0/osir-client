@@ -139,7 +139,11 @@ pub(crate) fn non_model_settings(
     let invalid = || MANAGED_BINDING_ERROR.to_string();
     let root = value.as_object_mut().ok_or_else(invalid)?;
     match app {
-        AppType::Claude | AppType::Gemini => {
+        AppType::Claude | AppType::Gemini | AppType::Agy => {
+            if app == &AppType::Agy {
+                crate::services::provider::agy_direct::gateway_models(settings)
+                    .map_err(|_| invalid())?;
+            }
             if let Some(env) = root
                 .get_mut("env")
                 .and_then(serde_json::Value::as_object_mut)
@@ -173,7 +177,7 @@ pub(crate) fn non_model_settings(
                     }
                 }
             }
-            if matches!(app, AppType::Gemini) {
+            if matches!(app, AppType::Gemini | AppType::Agy) {
                 if let Some(catalog) = root.remove("modelCatalog") {
                     let models =
                         crate::gemini_config::catalog_models(&catalog).ok_or_else(invalid)?;
@@ -202,7 +206,10 @@ pub(crate) fn non_model_settings(
                             config.remove("model");
                         }
                     }
-                    if let Some(experimental) = config.get_mut("experimental") {
+                    if let Some(experimental) = config
+                        .get_mut("experimental")
+                        .filter(|_| app == &AppType::Gemini)
+                    {
                         let experimental = experimental.as_object_mut().ok_or_else(invalid)?;
                         if let Some(enabled) = experimental.remove("contextManagement") {
                             if !enabled.is_boolean() {
@@ -213,7 +220,10 @@ pub(crate) fn non_model_settings(
                             config.remove("experimental");
                         }
                     }
-                    if let Some(context) = config.get_mut("contextManagement") {
+                    if let Some(context) = config
+                        .get_mut("contextManagement")
+                        .filter(|_| app == &AppType::Gemini)
+                    {
                         let context = context.as_object_mut().ok_or_else(invalid)?;
                         if let Some(history) = context.get_mut("historyWindow") {
                             let history = history.as_object_mut().ok_or_else(invalid)?;
@@ -537,7 +547,7 @@ mod tests {
         assert!(non_model_settings(&AppType::Codex, &json!({"config":"model = 1"})).is_err());
     }
     #[test]
-    fn four_tools_accept_only_model_edits_and_keep_binding() {
+    fn managed_tools_accept_only_model_edits_and_keep_binding() {
         use crate::services::osir::key_vault::KeyTool;
         let cases = [
             (
@@ -551,6 +561,12 @@ mod tests {
                 KeyTool::GeminiCli,
                 json!({"env":{"GOOGLE_GEMINI_BASE_URL":"https://api.osirclaw.com","GEMINI_MODEL":"a"}}),
                 json!({"env":{"GOOGLE_GEMINI_BASE_URL":"https://api.osirclaw.com"},"config":{"model":{"name":"b"}},"modelCatalog":{"models":[{"model":"a"},{"model":"b"}]}}),
+            ),
+            (
+                AppType::Agy,
+                KeyTool::AntigravityCli,
+                json!({"options":{"baseURL":"https://api.osirclaw.com/v1"},"config":{"model":{"name":"a"}}}),
+                json!({"options":{"baseURL":"https://api.osirclaw.com/v1"},"config":{"model":{"name":"b"}},"modelCatalog":{"models":[{"model":"a"},{"model":"b"}]}}),
             ),
             (
                 AppType::OpenCode,

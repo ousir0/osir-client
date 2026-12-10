@@ -145,7 +145,7 @@ impl TrustedKeyReplacement {
                     }
                 }
             }
-            AppType::Gemini => {
+            AppType::Gemini | AppType::Agy => {
                 row.settings_config["env"]
                     .as_object_mut()
                     .ok_or("原连接配置无效")?
@@ -233,6 +233,14 @@ impl ConnectionRequest {
                 Ok(AppType::Dsh)
             }
             "gemini" => Ok(AppType::Gemini),
+            "agy"
+                if [self.model.as_str()]
+                    .into_iter()
+                    .chain(self.models.iter().map(String::as_str))
+                    .all(crate::services::provider::agy_direct::valid_gateway_model) =>
+            {
+                Ok(AppType::Agy)
+            }
             _ => Err("此工具不支持账户连接".into()),
         }
     }
@@ -309,7 +317,7 @@ pub fn provider_row(request: &ConnectionRequest, id: String) -> Result<Provider,
         AppType::Claude | AppType::ClaudeDesktop => {
             json!({"env":{"ANTHROPIC_BASE_URL":origin,"ANTHROPIC_MODEL":model}})
         }
-        AppType::Gemini => json!({
+        AppType::Gemini | AppType::Agy => json!({
             "env":{"GOOGLE_GEMINI_BASE_URL":origin},
             "config":{"model":{"name":model}},
             "modelCatalog":{"models":models.iter().map(|id| json!({"model":id})).collect::<Vec<_>>()},

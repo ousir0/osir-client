@@ -5983,7 +5983,7 @@ impl ProviderService {
             .meta
             .as_ref()
             .is_some_and(|m| m.osir_binding.is_some());
-        let writes_live = if !managed {
+        let writes_live = if !managed || app_type == AppType::Agy {
             false
         } else if app_type.is_additive_mode() {
             add_to_live && !matches!(provider.category.as_deref(), Some("omo") | Some("omo-slim"))
@@ -6548,7 +6548,7 @@ impl ProviderService {
     ) -> Result<Provider, AppError> {
         if !matches!(
             app_type,
-            AppType::Codex | AppType::Claude | AppType::Gemini | AppType::OpenCode
+            AppType::Codex | AppType::Claude | AppType::Gemini | AppType::OpenCode | AppType::Agy
         ) {
             return Err(AppError::InvalidInput("此工具不支持账户换钥".into()));
         }
@@ -6608,7 +6608,7 @@ impl ProviderService {
     ) -> Result<(), AppError> {
         if !matches!(
             app_type,
-            AppType::Codex | AppType::Claude | AppType::Gemini | AppType::OpenCode
+            AppType::Codex | AppType::Claude | AppType::Gemini | AppType::OpenCode | AppType::Agy
         ) {
             return Err(AppError::InvalidInput("此工具不支持账户换钥".into()));
         }
@@ -6777,6 +6777,11 @@ impl ProviderService {
             )?;
         }
         Self::normalize_usage_script_credential_overrides(&app_type, &mut provider);
+
+        if app_type == AppType::Agy && !provider_id_changed {
+            state.db.save_provider(app_type.as_str(), &provider)?;
+            return Ok(true);
+        }
 
         if provider_id_changed {
             if !app_type.is_additive_mode() {
@@ -7162,17 +7167,13 @@ impl ProviderService {
         // Hold through reference checks, member removal and DB deletion. The
         // lock entry migrates historical managed identity before evidence is lost,
         // including rows already removed from the active member list.
-        let _codex_delete_guard = if app_type == AppType::Codex {
+        let _switch_guard = if matches!(app_type, AppType::Codex | AppType::Agy) {
             crate::mode::controller::lock_settled_blocking(state, &app_type)?
         } else {
             None
         };
 
-        // For other apps: 本地记录、DB、代理路由任何一处指着它都不能删。Antigravity 没有
-        // 「启用」，旧版留下的直连指针不拦删除。
-        if app_type != AppType::Agy
-            && crate::mode::current::is_referenced(&state.db, &app_type, id)?
-        {
+        if crate::mode::current::is_referenced(&state.db, &app_type, id)? {
             return Err(AppError::Message(
                 "无法删除当前正在使用的供应商".to_string(),
             ));
@@ -8645,10 +8646,7 @@ impl ProviderService {
                 use crate::gemini_config::validate_gemini_settings;
                 validate_gemini_settings(&provider.settings_config)?
             }
-            AppType::Agy => {
-                use crate::gemini_config::validate_gemini_settings;
-                validate_gemini_settings(&provider.settings_config)?
-            }
+            AppType::Agy => agy_direct::validate(provider)?,
             AppType::GrokBuild => {
                 let settings = provider.settings_config.as_object().ok_or_else(|| {
                     AppError::localized(

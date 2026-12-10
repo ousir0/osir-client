@@ -196,48 +196,51 @@ fn agy_official_login_does_not_need_or_create_a_private_profile() {
         "config": {"model": {"name": "Fixture Model"}}
     }));
     row.category = Some("official".into());
-    let launch = agy_launch(Some(&row), None).unwrap();
+    let launch = agy_launch(Some(&row)).unwrap();
     assert_eq!(launch.args, ["--model=Fixture Model"]);
     assert_eq!(env_value(&launch, "GEMINI_API_KEY"), None);
     assert_eq!(env_value(&launch, "GOOGLE_GEMINI_BASE_URL"), None);
-    assert!(agy_launch(None, None).unwrap().args.is_empty());
+    assert!(agy_launch(None).unwrap().args.is_empty());
 }
 
 #[test]
-fn agy_key_mode_reuses_only_an_already_applied_matching_profile() {
-    let root = tempfile::tempdir().unwrap();
-    let profile = root.path().join("existing-profile");
-    let row = provider(serde_json::json!({
-        "env": {"GEMINI_API_KEY":"synthetic-key", "GOOGLE_GEMINI_BASE_URL":"https://fixture.example"},
-        "config": {"model": {"name":"Fixture Model"}}
+fn agy_gateway_launch_uses_selected_model_and_clears_inherited_gateway_overrides() {
+    let mut row = provider(serde_json::json!({
+        "options": {"apiKey":"synthetic-key", "baseURL":"https://fixture.example/v1"},
+        "config": {"model": {"name":"provider/main"}},
+        "modelCatalog":{"models":[{"model":"provider/main"},{"model":"other"},{"model":"other"}]}
     }));
+    row.meta = Some(crate::provider::ProviderMeta {
+        api_format: Some("openai_chat".into()),
+        ..Default::default()
+    });
+    let launch = agy_launch(Some(&row)).unwrap();
     assert_eq!(
-        agy_launch(Some(&row), Some(&profile)).err().as_deref(),
-        Some(CONFIG_MISSING)
+        launch.args,
+        [
+            "--model=provider/main",
+            r#"--settings={"modelProvider":null}"#
+        ]
     );
-    assert!(!profile.exists());
-    let settings = profile.join("antigravity-cli/settings.json");
-    std::fs::create_dir_all(settings.parent().unwrap()).unwrap();
-    std::fs::write(
-        &settings,
-        r#"{"modelProvider":"gemini","model":"Fixture Model","preserved":true}"#,
-    )
-    .unwrap();
-    let before = std::fs::read(&settings).unwrap();
-    let launch = agy_launch(Some(&row), Some(&profile)).unwrap();
-    assert_eq!(launch.args, [format!("--gemini_dir={}", profile.display())]);
-    assert_eq!(env_value(&launch, "GEMINI_API_KEY"), Some("synthetic-key"));
+    assert_eq!(
+        env_value(&launch, "AGY_LLM_GATEWAY_MODELS"),
+        Some("provider/main,other")
+    );
+    assert_eq!(
+        env_value(&launch, "AGY_LLM_GATEWAY_TIER_FLASH"),
+        Some("provider/main")
+    );
+    assert!(launch.env.contains(&("AGY_LLM_GATEWAY_HEADERS", None)));
     assert!(!unix_launch_command(&launch).contains("synthetic-key"));
-    assert_eq!(std::fs::read(&settings).unwrap(), before);
-    std::fs::write(
-        &settings,
-        r#"{"modelProvider":"gemini","model":"Changed Model"}"#,
-    )
-    .unwrap();
-    assert_eq!(
-        agy_launch(Some(&row), Some(&profile)).err().as_deref(),
-        Some(CONFIG_CHANGED)
-    );
+    assert!(unix_launch_env_file(&launch).contains("synthetic-key"));
+    let (batch, carried) = build_windows_launch_env(&launch);
+    assert!(!batch.contains("synthetic-key"));
+    assert!(carried.contains(&("AGY_LLM_GATEWAY_API_KEY".into(), "synthetic-key".into())));
+
+    for broken in ["provider,main", "provider\nmain", "unlisted-model"] {
+        row.settings_config["config"]["model"]["name"] = serde_json::json!(broken);
+        assert!(agy_launch(Some(&row)).is_err());
+    }
 }
 
 #[cfg(unix)]

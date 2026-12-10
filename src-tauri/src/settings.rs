@@ -1431,6 +1431,12 @@ pub fn get_effective_current_provider(
         let _ = set_current_provider(app_type, None);
     }
 
+    // Antigravity's provider applies to launches on this device. A legacy
+    // database flag must not override the choice to use the native login.
+    if app_type == &AppType::Agy {
+        return Ok(None);
+    }
+
     // Fallback 到数据库的 is_current
     db.get_current_provider(app_type.as_str())
 }

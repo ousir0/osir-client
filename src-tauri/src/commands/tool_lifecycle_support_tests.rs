@@ -192,7 +192,17 @@ fn lifecycle_failure_categories_never_return_secret_output() {
         ("npm ERR! ECONNRESET", Failure::Network),
         ("EACCES permission denied", Failure::Permission),
         ("ENOSPC no space left on device", Failure::DiskFull),
-        ("npm WARN EBADENGINE Unsupported engine", Failure::Node),
+        ("npm WARN EBADENGINE Unsupported engine", Failure::Failed),
+        ("npm error code EBADENGINE", Failure::Node),
+        ("npm ERR! code EBADENGINE", Failure::Node),
+        (
+            "npm WARN EBADENGINE Unsupported engine\nnpm ERR! ECONNRESET",
+            Failure::Network,
+        ),
+        (
+            "Cannot find module './unrelated-module.js'",
+            Failure::Failed,
+        ),
         (
             "/usr/bin/env: node: No such file or directory",
             Failure::Node,

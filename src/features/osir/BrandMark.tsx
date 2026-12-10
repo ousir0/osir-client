@@ -23,6 +23,10 @@ export function ToolBrandIcon(props: ToolProps | ToolId, iconSize = 20) {
       return <GeminiIcon size={size} />;
     case "opencode":
       return <BrandGlyph icon="opencode" name="OpenCode" size={size} />;
+    case "agy":
+      return (
+        <BrandGlyph icon="antigravity" name="Antigravity CLI" size={size} />
+      );
   }
 }
 

@@ -867,6 +867,11 @@ fn migration_from_v3_8_schema_v1_to_current_schema_v3() {
 
     // 按应用启动流程：先 create_tables（补齐新增表），再 apply_schema_migrations（按 user_version 迁移）
     Database::create_tables_on_conn(&conn).expect("create tables");
+    conn.execute(
+        "UPDATE proxy_config SET max_retries = 9 WHERE app_type = 'claude'",
+        [],
+    )
+    .expect("customize legacy proxy settings");
     Database::apply_schema_migrations_on_conn(&conn).expect("apply migrations");
 
     assert_eq!(
@@ -948,11 +953,21 @@ fn migration_from_v3_8_schema_v1_to_current_schema_v3() {
         "skills migration snapshot should preserve legacy app mapping"
     );
 
-    // v3.9+ 新增：proxy_config 三行 seed 必须存在（否则 UI 会查不到默认值）
-    let proxy_rows: i64 = conn
-        .query_row("SELECT COUNT(*) FROM proxy_config", [], |r| r.get(0))
-        .expect("count proxy_config rows");
-    assert_eq!(proxy_rows, 4);
+    let mut proxy_rows = conn
+        .prepare("SELECT app_type, max_retries FROM proxy_config ORDER BY app_type")
+        .expect("read proxy settings");
+    let rows = proxy_rows
+        .query_map([], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
+        })
+        .expect("query proxy settings")
+        .collect::<Result<Vec<_>, _>>()
+        .expect("read migrated proxy rows");
+    assert_eq!(
+        rows.iter().map(|(app, _)| app.as_str()).collect::<Vec<_>>(),
+        ["agy", "claude", "codex", "gemini", "grokbuild"]
+    );
+    assert_eq!(rows[1].1, 9, "retain existing Claude proxy settings");
 
     // model_pricing 应具备默认数据（迁移时会 seed）
     let pricing_rows: i64 = conn

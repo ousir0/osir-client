@@ -51,7 +51,7 @@ use std::sync::Mutex;
 
 /// Reviewed shared schema ceiling. OSIR-specific revisions are tracked
 /// separately in compatibility.rs because the migration histories diverged.
-pub(crate) const SCHEMA_VERSION: i32 = 26;
+pub(crate) const SCHEMA_VERSION: i32 = 31;
 
 /// 安全地序列化 JSON，避免 unwrap panic
 pub(crate) fn to_json_string<T: Serialize>(value: &T) -> Result<String, AppError> {

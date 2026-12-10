@@ -140,7 +140,7 @@ impl Database {
 
         // 8. Proxy Config 表（三行结构，app_type 主键）
         conn.execute("CREATE TABLE IF NOT EXISTS proxy_config (
-            app_type TEXT PRIMARY KEY CHECK (app_type IN ('claude','codex','gemini','grokbuild')),
+            app_type TEXT PRIMARY KEY CHECK (app_type IN ('claude','codex','gemini','grokbuild','agy')),
             proxy_enabled INTEGER NOT NULL DEFAULT 0, listen_address TEXT NOT NULL DEFAULT '127.0.0.1',
             listen_port INTEGER NOT NULL DEFAULT 15721, enable_logging INTEGER NOT NULL DEFAULT 1,
             enabled INTEGER NOT NULL DEFAULT 0, auto_failover_enabled INTEGER NOT NULL DEFAULT 0,
@@ -665,6 +665,43 @@ impl Database {
                     25 => {
                         Self::reconcile_local_schema(conn)?;
                         Self::set_user_version(conn, 26)?;
+                    }
+                    // Match the shared migrations through CC Switch e34b91cfcf0a.
+                    26 => {
+                        if Self::table_exists(conn, "skill_repos")? {
+                            Self::add_column_if_missing(
+                                conn,
+                                "skill_repos",
+                                "host",
+                                "TEXT NOT NULL DEFAULT 'github.com'",
+                            )?;
+                        }
+                        if Self::table_exists(conn, "skills")? {
+                            Self::add_column_if_missing(conn, "skills", "repo_host", "TEXT")?;
+                        }
+                        Self::set_user_version(conn, 27)?;
+                    }
+                    27..=28 | 30 => {
+                        let column = match version {
+                            27 => "enabled_codebuddy",
+                            28 => "enabled_zcode",
+                            _ => "enabled_qoder",
+                        };
+                        for table in ["mcp_servers", "skills"] {
+                            if Self::table_exists(conn, table)? {
+                                Self::add_column_if_missing(
+                                    conn,
+                                    table,
+                                    column,
+                                    "BOOLEAN NOT NULL DEFAULT 0",
+                                )?;
+                            }
+                        }
+                        Self::set_user_version(conn, version + 1)?;
+                    }
+                    29 => {
+                        Self::migrate_antigravity_proxy_config(conn)?;
+                        Self::set_user_version(conn, 30)?;
                     }
                     _ => {
                         return Err(AppError::Database(format!(
@@ -1552,15 +1589,41 @@ impl Database {
 
     /// v13 -> v14: allow Grok Build to own an independent proxy configuration row.
     fn migrate_v13_to_v14(conn: &Connection) -> Result<(), AppError> {
+        Self::rebuild_proxy_config_with_current_apps(conn)
+    }
+
+    fn migrate_antigravity_proxy_config(conn: &Connection) -> Result<(), AppError> {
+        if !Self::table_exists(conn, "proxy_config")? {
+            return Ok(());
+        }
+        match Self::seed_antigravity_proxy_config(conn) {
+            Ok(()) => return Ok(()),
+            Err(rusqlite::Error::SqliteFailure(error, _))
+                if error.extended_code == rusqlite::ffi::SQLITE_CONSTRAINT_CHECK => {}
+            Err(error) => return Err(error.into()),
+        }
+        Self::validate_proxy_config_before_rebuild(conn)?;
+        Self::rebuild_proxy_config_with_current_apps(conn)?;
+        Ok(Self::seed_antigravity_proxy_config(conn)?)
+    }
+
+    fn seed_antigravity_proxy_config(conn: &Connection) -> rusqlite::Result<()> {
+        conn.execute(
+            "INSERT INTO proxy_config (app_type)
+             SELECT 'agy' WHERE NOT EXISTS (SELECT 1 FROM proxy_config WHERE app_type = 'agy')",
+            [],
+        )?;
+        Ok(())
+    }
+
+    fn rebuild_proxy_config_with_current_apps(conn: &Connection) -> Result<(), AppError> {
         if !Self::table_exists(conn, "proxy_config")? {
             return Ok(());
         }
 
-        conn.execute("DROP TABLE IF EXISTS proxy_config_v14", [])
-            .map_err(|e| AppError::Database(e.to_string()))?;
         conn.execute(
             "CREATE TABLE proxy_config_v14 (
-                app_type TEXT PRIMARY KEY CHECK (app_type IN ('claude','codex','gemini','grokbuild')),
+                app_type TEXT PRIMARY KEY CHECK (app_type IN ('claude','codex','gemini','grokbuild','agy')),
                 proxy_enabled INTEGER NOT NULL DEFAULT 0,
                 listen_address TEXT NOT NULL DEFAULT '127.0.0.1',
                 listen_port INTEGER NOT NULL DEFAULT 15721,

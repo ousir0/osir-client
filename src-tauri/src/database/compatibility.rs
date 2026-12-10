@@ -46,10 +46,9 @@ impl Database {
                 return Err(Self::unsupported_schema());
             }
         }
-        // Legacy migrations handle sparse, older schemas. The newly accepted
-        // v26 must satisfy the entire shared column/primary-key contract before
-        // create_tables can fill gaps and conceal an unrelated/truncated DB.
-        if version == 26 {
+        // Legacy migrations handle sparse, older schemas. v26 and later have
+        // a shared contract that must be checked before any missing tables are added.
+        if version >= 26 {
             let baseline = Connection::open_in_memory()?;
             baseline.execute_batch(include_str!("upstream_v26_schema.sql"))?;
             Self::create_osir_model_credentials_table(&baseline)?;
@@ -71,6 +70,57 @@ impl Database {
                     }
                 }
             }
+            if version >= 27 {
+                Self::require_schema_column(conn, "skill_repos", "host")?;
+                Self::require_schema_column(conn, "skills", "repo_host")?;
+            }
+            for (introduced, column) in [
+                (28, "enabled_codebuddy"),
+                (29, "enabled_zcode"),
+                (31, "enabled_qoder"),
+            ] {
+                if version >= introduced {
+                    for table in ["mcp_servers", "skills"] {
+                        Self::require_schema_column(conn, table, column)?;
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn require_schema_column(conn: &Connection, table: &str, column: &str) -> Result<(), AppError> {
+        if !Self::schema_columns(conn, table)?.contains(&(column.to_owned(), 0)) {
+            return Err(Self::unsupported_schema());
+        }
+        Ok(())
+    }
+
+    pub(super) fn validate_proxy_config_before_rebuild(conn: &Connection) -> Result<(), AppError> {
+        let baseline = Connection::open_in_memory()?;
+        baseline.execute_batch(include_str!("upstream_v26_schema.sql"))?;
+        let actual = Self::schema_columns(conn, "proxy_config")?;
+        let expected = Self::schema_columns(&baseline, "proxy_config")?;
+        let extra_objects: bool = conn.query_row(
+            "SELECT EXISTS(
+                SELECT 1 FROM sqlite_schema WHERE tbl_name='proxy_config' AND sql IS NOT NULL AND type != 'table'
+                UNION ALL
+                SELECT 1 FROM sqlite_schema AS s, pragma_foreign_key_list(s.name) AS fk
+                WHERE s.type='table' AND fk.\"table\"='proxy_config'
+                UNION ALL
+                SELECT 1 FROM pragma_table_xinfo('proxy_config') WHERE hidden != 0
+            )",
+            [],
+            |row| row.get(0),
+        )?;
+        if extra_objects
+            || !expected.iter().all(|column| actual.contains(column))
+            || actual.iter().any(|column| {
+                !expected.contains(column)
+                    && (column.0.as_str(), column.1) != ("live_takeover_active", 0)
+            })
+        {
+            return Err(Self::unsupported_schema());
         }
         Ok(())
     }
@@ -97,7 +147,7 @@ impl Database {
     }
 
     /// Called inside the migration savepoint, including when user_version is
-    /// already 26. It does not overwrite upstream flags or OSIR credentials.
+    /// already current. Existing upstream flags and OSIR credentials are preserved.
     pub(super) fn reconcile_local_schema(conn: &Connection) -> Result<(), AppError> {
         Self::create_osir_model_credentials_table(conn)?;
         for table in ["mcp_servers", "skills"] {
@@ -116,7 +166,8 @@ impl Database {
         )?;
         conn.execute(
             "INSERT INTO settings(key,value) VALUES (?1,?2)
-             ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+             ON CONFLICT(key) DO UPDATE SET value=excluded.value
+             WHERE settings.value IS NOT excluded.value",
             [LOCAL_REVISION_KEY, LOCAL_REVISION],
         )?;
         Ok(())
@@ -167,6 +218,55 @@ impl Database {
 mod tests {
     use super::*;
 
+    const UPSTREAM_V31: &str = include_str!("upstream_v31_schema.sql");
+
+    #[test]
+    fn upstream_v31_preserves_provider_configuration() -> Result<(), AppError> {
+        let conn = Connection::open_in_memory()?;
+        conn.execute_batch(UPSTREAM_V31)?;
+        conn.execute_batch(
+            "INSERT INTO providers(id,app_type,name,settings_config,is_current)
+                 VALUES('synthetic','agy','Fixture','{\"model\":\"fixture-model\"}',1);
+             INSERT INTO mcp_servers(id,name,server_config,enabled_codebuddy,enabled_qoder)
+                 VALUES('m','Fixture','{}',1,1);
+             INSERT INTO skills(id,name,directory,enabled_zcode,repo_host)
+                 VALUES('s','Fixture','fixture',1,'source.example');
+             UPDATE proxy_config SET listen_port=17832,max_retries=9 WHERE app_type='agy';
+             INSERT INTO settings(key,value) VALUES('fixture_setting','retained');
+             ALTER TABLE providers ADD COLUMN external_field TEXT;
+             UPDATE providers SET external_field='retained';
+             CREATE TABLE external_table (value TEXT);
+             INSERT INTO external_table VALUES('retained');",
+        )?;
+        Database::initialize_schema_on_conn(&conn)?;
+        Database::initialize_schema_on_conn(&conn)?;
+        for query in [
+            "SELECT json_extract(settings_config,'$.model')='fixture-model' AND is_current=1
+                AND external_field='retained' FROM providers WHERE id='synthetic' AND app_type='agy'",
+            "SELECT enabled_codebuddy=1 AND enabled_qoder=1 FROM mcp_servers WHERE id='m'",
+            "SELECT enabled_zcode=1 AND repo_host='source.example' FROM skills WHERE id='s'",
+            "SELECT listen_port=17832 AND max_retries=9 FROM proxy_config WHERE app_type='agy'",
+            "SELECT value='retained' FROM settings WHERE key='fixture_setting'",
+            "SELECT value='retained' FROM external_table",
+        ] {
+            assert!(conn.query_row(query, [], |row| row.get::<_, bool>(0))?, "{query}");
+        }
+        assert_eq!(Database::get_user_version(&conn)?, SCHEMA_VERSION);
+        assert!(Database::table_exists(&conn, "osir_model_credentials")?);
+        Ok(())
+    }
+
+    #[test]
+    fn tagged_v31_with_unrecognized_structure_is_rejected_before_writes() -> Result<(), AppError> {
+        let conn = Connection::open_in_memory()?;
+        conn.execute_batch(UPSTREAM_V31)?;
+        conn.execute_batch("ALTER TABLE skills DROP COLUMN enabled_qoder;")?;
+        assert!(Database::initialize_schema_on_conn(&conn).is_err());
+        assert!(!Database::table_exists(&conn, "osir_model_credentials")?);
+        assert_eq!(Database::get_user_version(&conn)?, 31);
+        Ok(())
+    }
+
     #[test]
     fn upstream_v26_migrates_with_foreign_flags_and_osir_credentials() -> Result<(), AppError> {
         let conn = Connection::open_in_memory()?;
@@ -182,7 +282,7 @@ mod tests {
             [],
         )?;
         Database::initialize_schema_on_conn(&conn)?;
-        assert_eq!(Database::get_user_version(&conn)?, 26);
+        assert_eq!(Database::get_user_version(&conn)?, SCHEMA_VERSION);
         assert_eq!(
             Database::local_schema_revision(&conn)?.as_deref(),
             Some("1")
@@ -244,7 +344,7 @@ mod tests {
                 Database::set_user_version(&conn, version)?;
                 Database::initialize_schema_on_conn(&conn)?;
                 Database::validate_schema_before_writes(&conn)?;
-                assert_eq!(Database::get_user_version(&conn)?, 26);
+                assert_eq!(Database::get_user_version(&conn)?, SCHEMA_VERSION);
                 if osir && version >= 24 {
                     let payload: Vec<u8> = conn.query_row(
                         "SELECT payload FROM osir_model_credentials WHERE account='fixture'",
@@ -297,7 +397,7 @@ mod tests {
     #[test]
     fn invalid_local_revision_missing_local_table_and_future_version_do_not_write(
     ) -> Result<(), AppError> {
-        for (version, revision) in [(26, "2"), (26, "1"), (27, "1")] {
+        for (version, revision) in [(26, "2"), (26, "1"), (SCHEMA_VERSION + 1, "1")] {
             let conn = Connection::open_in_memory()?;
             conn.execute_batch(include_str!("upstream_v26_schema.sql"))?;
             Database::set_user_version(&conn, version)?;

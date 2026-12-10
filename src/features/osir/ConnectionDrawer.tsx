@@ -38,6 +38,8 @@ import {
   modelNames,
   setGeminiModels,
   isCodexConversationModel,
+  usesProviderModelCatalog,
+  isAgyGatewayModel,
   TOOL_NAMES,
   type ConnectionToolId,
   type ConnectionDraft,
@@ -76,12 +78,15 @@ export function ConnectionDrawer({
           name: managed && provider ? provider.name : "OSIR API",
           hideAggregationName: provider?.meta?.hideAggregationName ?? true,
           baseUrl:
-            tool === "codex" || tool === "opencode" || tool === "dsh"
+            tool === "codex" ||
+            tool === "opencode" ||
+            tool === "dsh" ||
+            tool === "agy"
               ? "https://api.osirclaw.com/v1"
               : "https://api.osirclaw.com",
           apiKey: "",
           model:
-            (tool === "dsh" || tool === "gemini") && provider
+            (tool === "dsh" || usesProviderModelCatalog(tool)) && provider
               ? readConnection(provider, tool).model
               : "",
           protocol:
@@ -95,8 +100,12 @@ export function ConnectionDrawer({
         },
   );
   const [models, setModels] = useState<string[]>(() =>
-    tool === "gemini" && provider ? modelNames(provider, tool) : [],
+    usesProviderModelCatalog(tool) && provider
+      ? modelNames(provider, tool)
+      : [],
   );
+  const agyGateway = tool === "agy" && draft.protocol === "openai_chat";
+  const requiresFetchedModel = usesProviderModelCatalog(tool) && !agyGateway;
   const [catalogChanged, setCatalogChanged] = useState(false);
   const [context, setContext] = useState(() =>
     readConnectionContext(provider, tool),
@@ -199,7 +208,7 @@ export function ConnectionDrawer({
       (provider?.meta?.hideAggregationName ?? true);
   const defaultChanged = (value: ConnectionDraft) =>
     !!provider &&
-    (tool === "dsh" || tool === "gemini") &&
+    (tool === "dsh" || usesProviderModelCatalog(tool)) &&
     value.model !== readConnection(provider, tool).model;
   const set = (key: keyof ConnectionDraft, value: string) => {
     const next = { ...draft, [key]: value };
@@ -258,12 +267,13 @@ export function ConnectionDrawer({
       const modelIds = [
         ...new Set(
           list
-            .filter(
-              (model) =>
-                (tool !== "codex" &&
-                  tool !== "claude-desktop" &&
-                  tool !== "dsh") ||
-                isCodexConversationModel(model.id, model),
+            .filter((model) =>
+              agyGateway
+                ? isAgyGatewayModel(model.id, model)
+                : (tool !== "codex" &&
+                    tool !== "claude-desktop" &&
+                    tool !== "dsh") ||
+                  isCodexConversationModel(model.id, model),
             )
             .map((model) => model.id)
             .filter(Boolean),
@@ -276,7 +286,7 @@ export function ConnectionDrawer({
           model: defaultConnectionModel(tool, modelIds, draft.model),
         };
         setDraft(next);
-        if (tool === "gemini") {
+        if (usesProviderModelCatalog(tool)) {
           const changed =
             !provider ||
             !provider.settingsConfig.modelCatalog ||
@@ -290,7 +300,7 @@ export function ConnectionDrawer({
       }
       if (!modelIds.length)
         setError(
-          tool === "gemini"
+          requiresFetchedModel
             ? "服务未返回可用模型，请检查密钥、分组权限和服务地址后重试。"
             : "服务未返回可用模型，请检查分组权限或填写准确的模型 ID。",
         );
@@ -344,7 +354,10 @@ export function ConnectionDrawer({
           throw new Error("请选择此连接中的可用模型。");
         configured.settingsConfig.defaultModel = draft.model;
       }
-      if (tool === "gemini" && (defaultChanged(draft) || catalogChanged)) {
+      if (
+        usesProviderModelCatalog(tool) &&
+        (defaultChanged(draft) || catalogChanged)
+      ) {
         if (
           readConnection(latest, tool).model !==
             readConnection(provider, tool).model ||
@@ -408,7 +421,7 @@ export function ConnectionDrawer({
   async function save() {
     if (managed || loadingBase || baseError || pending.current) return;
     if (
-      tool === "gemini" &&
+      requiresFetchedModel &&
       (!models.length || !models.includes(draft.model.trim()))
     ) {
       setError("请先成功获取模型目录，并选择其中一个模型后再保存。");
@@ -426,7 +439,7 @@ export function ConnectionDrawer({
         provider && editBase
           ? { ...provider, settingsConfig: editBase }
           : provider,
-        tool === "gemini" ? models : undefined,
+        usesProviderModelCatalog(tool) ? models : undefined,
       );
       const configured = applyConnectionContext(
         result,
@@ -758,7 +771,7 @@ export function ConnectionDrawer({
                 busy={busy}
                 onBusy={reportBusy}
               />
-              {(tool === "dsh" || tool === "gemini") && (
+              {(tool === "dsh" || usesProviderModelCatalog(tool)) && (
                 <label>
                   默认模型
                   <select
@@ -766,7 +779,7 @@ export function ConnectionDrawer({
                     disabled={busy || preview}
                     onChange={(event) => set("model", event.target.value)}
                   >
-                    {(tool === "gemini"
+                    {(usesProviderModelCatalog(tool)
                       ? models
                       : Object.keys(provider.settingsConfig.models ?? {})
                     ).map((id) => (
@@ -777,7 +790,7 @@ export function ConnectionDrawer({
                   </select>
                 </label>
               )}
-              {tool === "gemini" && (
+              {usesProviderModelCatalog(tool) && (
                 <button
                   type="button"
                   disabled={busy || preview}
@@ -803,7 +816,7 @@ export function ConnectionDrawer({
                       setContext(contextBase.current);
                       setAccountDirty(false);
                       setCatalogChanged(false);
-                      if (tool === "gemini")
+                      if (usesProviderModelCatalog(tool))
                         setModels(modelNames(provider, tool));
                       setDraft((value) => ({
                         ...value,
@@ -959,7 +972,9 @@ export function ConnectionDrawer({
                       ? "预览请填写演示值"
                       : tool === "dsh" && provider
                         ? "留空保留已保存密钥"
-                        : "粘贴该分组绑定的密钥"
+                        : tool === "agy"
+                          ? "填写供应商提供的 API 密钥"
+                          : "粘贴该分组绑定的密钥"
                   }
                 />
               </label>
@@ -979,6 +994,9 @@ export function ConnectionDrawer({
                     <small>非 Responses 协议通过 Codex 多模型聚合使用。</small>
                   )}
                 </label>
+              )}
+              {agyGateway && (
+                <small>使用兼容 OpenAI Chat Completions 的服务地址。</small>
               )}
               <div className="osir-row">
                 <strong>{tool === "opencode" ? "连接模型" : "默认模型"}</strong>
@@ -1000,7 +1018,7 @@ export function ConnectionDrawer({
               </div>
               <label>
                 <span className="sr-only">模型 ID</span>
-                {tool === "gemini" ? (
+                {requiresFetchedModel ? (
                   <select
                     aria-label="模型 ID"
                     value={draft.model}
@@ -1027,7 +1045,7 @@ export function ConnectionDrawer({
                     placeholder="从列表选择或填写模型 ID"
                   />
                 )}
-                {tool !== "gemini" && (
+                {!requiresFetchedModel && (
                   <datalist id="osir-model-options">
                     {models.map((model) => (
                       <option key={model} value={model} />
@@ -1035,13 +1053,13 @@ export function ConnectionDrawer({
                   </datalist>
                 )}
               </label>
-              {tool !== "dsh" && (
+              {tool !== "dsh" && tool !== "agy" && (
                 <p className="osir-muted">
                   密钥的分组由 OSIR 网站绑定。此处不会修改云端分组。
                 </p>
               )}
               {!managed && contextFields(blocked)}
-              {provider && (
+              {provider && tool !== "agy" && (
                 <p className="osir-muted">
                   编辑当前已生效的供应商时，保存后将同步工具配置。
                 </p>
@@ -1071,7 +1089,7 @@ export function ConnectionDrawer({
                         tool === "dsh" && provider?.settingsConfig._osirDshKey
                       )) ||
                     !draft.model.trim() ||
-                    (tool === "gemini" &&
+                    (requiresFetchedModel &&
                       (!models.length ||
                         !models.includes(draft.model.trim()))) ||
                     !draft.baseUrl.trim()

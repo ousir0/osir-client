@@ -138,6 +138,7 @@ fn saved_locations(
         ("claude-desktop", KeyTool::ClaudeDesktop),
         ("opencode", KeyTool::OpenCode),
         ("gemini", KeyTool::GeminiCli),
+        ("agy", KeyTool::AntigravityCli),
     ] {
         check_account(auth, expected, account)?;
         let providers = db.get_all_providers(app).map_err(|_| LOCAL_READ_FAILED)?;

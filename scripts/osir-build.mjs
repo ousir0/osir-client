@@ -155,6 +155,7 @@ const inputFiles = [
   "tests/components/useOsirAnywhere.test.tsx",
   "tests/fixtures/copilot-endpoint-cases.json",
   "src-tauri/src/database/upstream_v26_schema.sql",
+  "src-tauri/src/database/upstream_v31_schema.sql",
   "src-tauri/resources/products/osir-anywhere/release-public.pub",
   "src-tauri/resources/products/osir-anywhere/manifest.dev.json",
   "scripts/osir-build.mjs",

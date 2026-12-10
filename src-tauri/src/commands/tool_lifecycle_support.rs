@@ -113,20 +113,6 @@ pub(super) fn classify_diagnostic(text: &str) -> Failure {
         Failure::Dns
     } else if native_incomplete(&text) {
         Failure::NativeIncomplete
-    } else if contains(&[
-        "ebadengine",
-        "unsupported engine",
-        "node: command not found",
-        "node: no such file",
-        "npm: command not found",
-        "npm: no such file",
-        "'node' is not recognized",
-        "'npm' is not recognized",
-        "cannot find module",
-        "requires node",
-        "node.js version",
-    ]) {
-        Failure::Node
     } else if contains(&["etimedout", "timed out", "timeout"]) {
         Failure::Timeout
     } else if contains(&[
@@ -148,6 +134,20 @@ pub(super) fn classify_diagnostic(text: &str) -> Failure {
         "503 service unavailable",
     ]) {
         Failure::Network
+    } else if contains(&[
+        "npm error code ebadengine",
+        "npm err! code ebadengine",
+        "node: command not found",
+        "node: no such file",
+        "npm: command not found",
+        "npm: no such file",
+        "'node' is not recognized",
+        "'npm' is not recognized",
+        "'npm.cmd' is not recognized",
+        "the term 'npm' is not recognized",
+        "requires node.js",
+    ]) {
+        Failure::Node
     } else {
         Failure::Failed
     }

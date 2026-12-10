@@ -16,6 +16,9 @@ use tauri_plugin_opener::OpenerExt;
 
 #[path = "tool_lifecycle_support.rs"]
 mod tool_lifecycle_support;
+#[cfg(target_os = "windows")]
+#[path = "tool_lifecycle_windows.rs"]
+mod tool_lifecycle_windows;
 #[path = "tool_node_requirement.rs"]
 mod tool_node_requirement;
 #[path = "tool_uninstall.rs"]
@@ -387,11 +390,21 @@ pub async fn run_tool_lifecycle_action(
             .await;
     }
     let action = ToolLifecycleAction::from_str(&action)?;
+    #[cfg(target_os = "windows")]
+    let mut node_repair = std::collections::HashSet::new();
     if matches!(action, ToolLifecycleAction::Update) {
         for tool in &requested {
-            tool_node_requirement::ensure_update_node(tool)
+            if tool_node_requirement::ensure_update_node(tool)
                 .await
-                .map_err(|_| tool_lifecycle_support::Failure::Node.message())?;
+                .is_err()
+            {
+                #[cfg(target_os = "windows")]
+                if tool_lifecycle_windows::supports_repair(tool) {
+                    node_repair.insert(*tool);
+                    continue;
+                }
+                return Err(tool_lifecycle_support::Failure::Node.message());
+            }
         }
     }
 
@@ -406,6 +419,14 @@ pub async fn run_tool_lifecycle_action(
             // Preserve the existing per-installation source anchoring. Execute
             // one tool at a time so status/error metadata identifies its action.
             for tool in tools {
+                let target = format!("{tool}_{label}");
+                #[cfg(target_os = "windows")]
+                if let Some(result) = tool_lifecycle_windows::run(
+                    tool, action, node_repair.contains(*tool), &target
+                ) {
+                    result?;
+                    continue;
+                }
                 let command_line = build_tool_lifecycle_command(
                     &[*tool],
                     action,
@@ -415,7 +436,21 @@ pub async fn run_tool_lifecycle_action(
                     log::info!("tool_lifecycle prepare_failed tool={tool} action={label} category=TOOL_INSTALL_FAILED");
                     tool_lifecycle_support::Failure::Failed.message()
                 })?;
-                run_tool_lifecycle_silently(&command_line, &format!("{tool}_{label}"))?;
+                let result = run_tool_lifecycle_silently(&command_line, &target);
+                #[cfg(target_os = "windows")]
+                if result.as_ref().is_err_and(|error| {
+                    error.starts_with(tool_lifecycle_support::Failure::Node.code())
+                        || (*tool == "claude"
+                            && error.starts_with(
+                                tool_lifecycle_support::Failure::NativeIncomplete.code(),
+                            ))
+                }) {
+                    if let Some(repair) = tool_lifecycle_windows::run(tool, action, true, &target) {
+                        repair?;
+                        continue;
+                    }
+                }
+                result?;
             }
             Ok(())
         })
@@ -459,6 +494,12 @@ fn run_tool_lifecycle_silently(command_line: &str, label: &str) -> Result<(), St
         .map_err(|e| tool_lifecycle_support::io_failure(&e).message())?;
 
     let mut command = windows_lifecycle_command(&bat_file, &effective_path_string());
+    if matches!(
+        label,
+        "gemini_tool_install" | "gemini_tool_update" | "claude_tool_update"
+    ) {
+        command.env("npm_config_engine_strict", "true");
+    }
     tool_lifecycle_support::run_lifecycle(&mut command, label)
 }
 
@@ -1373,6 +1414,9 @@ async fn get_single_tool_version_impl(
         }
         _ => None,
     };
+    #[cfg(target_os = "windows")]
+    let update_blocked_by_node =
+        update_blocked_by_node.filter(|_| !tool_lifecycle_windows::supports_repair(tool));
 
     ToolVersion {
         name: tool.to_string(),
@@ -2625,6 +2669,8 @@ fn build_tool_search_paths(tool: &str) -> Vec<std::path::PathBuf> {
     // 常见的安装路径（原生安装优先）
     // Preserve search priority without scanning all previous paths for every insertion.
     let mut search_paths = IndexSet::new();
+    #[cfg(target_os = "windows")]
+    tool_lifecycle_windows::append_search_paths(tool, &mut search_paths);
     if tool == "kimi" {
         let install_dir = std::env::var_os("KIMI_INSTALL_DIR")
             .filter(|value| !value.is_empty())
@@ -3279,6 +3325,9 @@ fn resolve_path_default(
     tool: &str,
     deadline: Option<CommandDeadline>,
 ) -> Result<Option<std::path::PathBuf>, String> {
+    if let Some(entry) = tool_lifecycle_windows::preferred_entry(tool) {
+        return Ok(Some(std::fs::canonicalize(&entry).unwrap_or(entry)));
+    }
     // Restrict `where` to the merged effective PATH. A bare `where {tool}` also
     // searches the current directory first, which would let a project-local
     // `codex.cmd` be executed by a passive version check. The `$PATH:pattern`
@@ -5488,13 +5537,12 @@ async fn switch_agy_to_bound_account(
         .map_err(|error| error.to_string())
 }
 
-/// Antigravity CLI：官方登录卡跑 `agy`，卡上设了模型就加 `--model`（只对这次会话生效）；
-/// Key 卡用它的私有 `--gemini_dir`，Key 和地址只经环境变量传给这一个进程。
+/// Antigravity CLI 的网关与模型只作用于此次会话。旧 Gemini 卡仍使用私有目录。
 fn agy_terminal_launch(provider: &crate::provider::Provider) -> Result<ProviderLaunch, String> {
     let launch = crate::services::provider::agy_direct::terminal_launch(provider)
         .map_err(|e| e.to_string())?;
     let Some(dir) = launch.gemini_dir else {
-        let (args, batch_command, batch_vars) = match launch.model {
+        let (mut args, mut batch_command, batch_vars) = match launch.model {
             Some(model) => (
                 vec![format!("--model={model}")],
                 format!("agy \"--model=%{AGY_MODEL_BATCH_VAR}%\""),
@@ -5502,8 +5550,18 @@ fn agy_terminal_launch(provider: &crate::provider::Provider) -> Result<ProviderL
             ),
             None => (Vec::new(), "agy".to_string(), Vec::new()),
         };
+        if launch
+            .env
+            .iter()
+            .any(|(name, value)| *name == "AGY_LLM_GATEWAY_API_KEY" && value.is_some())
+        {
+            // A saved Gemini backend takes precedence over the gateway in agy.
+            // Null restores the default backend for this launch only.
+            args.push(r#"--settings={"modelProvider":null}"#.into());
+            batch_command.push_str(r#" --settings="{\"modelProvider\":null}""#);
+        }
         return Ok(ProviderLaunch {
-            title: "Starting Antigravity CLI with your signed-in account",
+            title: "正在打开 Antigravity CLI",
             detail: None,
             program: "agy".into(),
             args,
@@ -5661,6 +5719,30 @@ fn unix_launch_env_file(launch: &ProviderLaunch) -> String {
         .collect()
 }
 
+#[cfg_attr(windows, allow(dead_code))]
+fn unix_launch_environment(launch: &ProviderLaunch) -> String {
+    let mut script = String::new();
+    for (index, (name, value)) in launch.env.iter().enumerate() {
+        if value.is_some() {
+            script.push_str(&format!(
+                "export {name}=\"${LAUNCH_ENV_PREFIX}{index}\"\nunset {LAUNCH_ENV_PREFIX}{index}\n"
+            ));
+        } else {
+            script.push_str(&format!("unset {name}\n"));
+        }
+    }
+    script
+}
+
+#[cfg_attr(windows, allow(dead_code))]
+fn unix_launch_invocation(launch: &ProviderLaunch) -> String {
+    std::iter::once(launch.program.as_str())
+        .chain(launch.args.iter().map(String::as_str))
+        .map(shell_word)
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
 /// 启动脚本：读进环境变量文件并删掉它，跑启动命令，删掉临时文件，最后换成用户的交互 shell。
 #[cfg_attr(windows, allow(dead_code))]
 fn build_unix_launcher_script(
@@ -5696,11 +5778,28 @@ fn build_unix_launcher_script(
             shell_single_quote(&detail.to_string_lossy())
         ));
     }
-    script.push_str(&build_provider_command_line(
-        shell,
-        &unix_launch_command(launch),
-        cwd,
-    ));
+    if launch
+        .env
+        .iter()
+        .any(|(name, value)| *name == "AGY_LLM_GATEWAY_API_KEY" && value.is_some())
+    {
+        script.push_str("(\n");
+        script.push_str(&unix_launch_environment(launch));
+        if let Some(dir) = cwd {
+            script.push_str(&format!(
+                "cd {} || exit 1\n",
+                shell_single_quote(&dir.to_string_lossy())
+            ));
+        }
+        script.push_str(&unix_launch_invocation(launch));
+        script.push_str("\n)\n");
+    } else {
+        script.push_str(&build_provider_command_line(
+            shell,
+            &unix_launch_command(launch),
+            cwd,
+        ));
+    }
     script.push('\n');
     // exec 不会触发 EXIT trap，所以在换成交互 shell 之前自己删。
     script.push_str(&remove_temp_files);
@@ -6222,6 +6321,10 @@ fn launch_windows_terminal(launch: &ProviderLaunch, cwd: Option<&Path>) -> Resul
         .collect();
     let (set_lines, extra_env) = build_windows_launch_env(launch);
     launch_env.extend(extra_env);
+    let clear_carriers: String = launch_env
+        .iter()
+        .map(|(name, _)| format!("set \"{name}=\"\r\n"))
+        .collect();
     let launch_env: Vec<(&str, &str)> = launch_env
         .iter()
         .map(|(key, value)| (key.as_str(), value.as_str()))
@@ -6240,7 +6343,7 @@ fn launch_windows_terminal(launch: &ProviderLaunch, cwd: Option<&Path>) -> Resul
 
     // setlocal 段里设的变量（含 Key）在程序退出后随 endlocal 撤掉，不留在这个 cmd 会话里。
     let content = format!(
-        "@echo off\r\n{cwd_command}setlocal\r\n{set_lines}echo {title}\r\n{command}\r\nendlocal\r\n{cleanup}del \"%~f0\" >nul 2>&1\r\n",
+        "@chcp 65001>nul\r\n@echo off\r\n{cwd_command}setlocal DisableDelayedExpansion\r\n{set_lines}echo {title}\r\n{command}\r\nendlocal\r\n{clear_carriers}{cleanup}del \"%~f0\" >nul 2>&1\r\n",
         title = escape_windows_batch_value(launch.title),
         command = launch.batch_command,
     );
@@ -6248,6 +6351,25 @@ fn launch_windows_terminal(launch: &ProviderLaunch, cwd: Option<&Path>) -> Resul
     std::fs::write(&bat_file, &content).map_err(|e| format!("写入批处理文件失败: {e}"))?;
 
     let bat_path = bat_file.to_string_lossy();
+    if !launch_env.is_empty() {
+        // A reused terminal can drop the per-launch environment. Giving cmd
+        // the temporary directory separately also keeps the path out of its parser.
+        use windows_sys::Win32::System::Threading::CREATE_NEW_CONSOLE;
+        let result = std::process::Command::new("cmd.exe")
+            .args(["/D", "/V:OFF", "/K"])
+            .arg(bat_file.file_name().expect("launcher has a file name"))
+            .current_dir(bat_file.parent().expect("launcher has a parent"))
+            .env("PATH", effective_path_string())
+            .envs(launch_env.iter().copied())
+            .creation_flags(CREATE_NEW_CONSOLE)
+            .spawn()
+            .map(|_| ())
+            .map_err(|_| "无法打开工具终端，请检查终端设置后重试".to_string());
+        if result.is_err() {
+            let _ = std::fs::remove_file(&bat_file);
+        }
+        return result;
+    }
     let ps_cmd = format!("& '{}'", bat_path);
 
     // Try the preferred terminal first
@@ -6308,6 +6430,9 @@ fn build_windows_launch_env(launch: &ProviderLaunch) -> (String, Vec<(String, St
     for (index, (name, value)) in entries.enumerate() {
         match value {
             None => lines.push_str(&format!("set \"{name}=\"\r\n")),
+            Some(value) if name == "AGY_LLM_GATEWAY_API_KEY" => {
+                carried.push((name.to_string(), value));
+            }
             Some(value) if value.is_ascii() => {
                 lines.push_str(&format!("set \"{name}={}\"\r\n", value.replace('%', "%%")))
             }

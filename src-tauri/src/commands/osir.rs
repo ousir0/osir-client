@@ -27,6 +27,7 @@ fn connection_tool(tool: &str) -> Result<crate::app_config::AppType, String> {
         "gemini" => Ok(AppType::Gemini),
         "opencode" => Ok(AppType::OpenCode),
         "dsh" => Ok(AppType::Dsh),
+        "agy" => Ok(AppType::Agy),
         _ => Err("此工具不支持账户连接".into()),
     }
 }
@@ -598,6 +599,7 @@ pub async fn osir_provider_models(
         "opencode" => crate::app_config::AppType::OpenCode,
         "dsh" => crate::app_config::AppType::Dsh,
         "gemini" => crate::app_config::AppType::Gemini,
+        "agy" => crate::app_config::AppType::Agy,
         _ => return Err("不支持此工具".into()),
     };
     let (secret, binding) = tokio::task::spawn_blocking(move || {
@@ -715,6 +717,7 @@ pub async fn osir_connect_key(
             crate::app_config::AppType::OpenCode => KeyTool::OpenCode,
             crate::app_config::AppType::Dsh => KeyTool::DeepseekHarness,
             crate::app_config::AppType::Gemini => KeyTool::GeminiCli,
+            crate::app_config::AppType::Agy => KeyTool::AntigravityCli,
             _ => return Err("不支持此工具".into()),
         },
     };
@@ -868,6 +871,7 @@ pub async fn osir_replace_connection_key(
             crate::app_config::AppType::ClaudeDesktop => KeyTool::ClaudeDesktop,
             crate::app_config::AppType::Gemini => KeyTool::GeminiCli,
             crate::app_config::AppType::OpenCode => KeyTool::OpenCode,
+            crate::app_config::AppType::Agy => KeyTool::AntigravityCli,
             crate::app_config::AppType::Dsh => KeyTool::DeepseekHarness,
             _ => return Err("此工具不支持账户换钥".into()),
         },

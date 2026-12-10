@@ -49,6 +49,7 @@ pub enum KeyTool {
     OpenCode,
     GeminiCli,
     DeepseekHarness,
+    AntigravityCli,
 }
 
 /// Non-secret context. group_id=None is a real ungrouped key, never a wildcard.

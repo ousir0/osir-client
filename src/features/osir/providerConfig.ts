@@ -13,9 +13,29 @@ import {
   updateGeminiHistoryTokenLimit,
 } from "@/components/providers/forms/geminiContextLimit";
 
-export const TOOL_IDS = ["codex", "claude", "opencode", "gemini"] as const;
+export const TOOL_IDS = [
+  "codex",
+  "claude",
+  "opencode",
+  "gemini",
+  "agy",
+] as const;
 export type ToolId = (typeof TOOL_IDS)[number];
 export type ConnectionToolId = ToolId | "claude-desktop" | "dsh";
+
+export function usesProviderModelCatalog(app: ConnectionToolId): boolean {
+  return app === "gemini" || app === "agy";
+}
+
+export function isAgyGatewayModel(id: string, metadata?: unknown): boolean {
+  return (
+    !!id &&
+    id === id.trim() &&
+    new TextEncoder().encode(id).length <= 256 &&
+    !/[,"\\\u0000-\u001f\u007f-\u009f]/.test(id) &&
+    isCodexConversationModel(id, metadata)
+  );
+}
 export const TOOL_NAMES: Record<ConnectionToolId, string> = {
   dsh: "DeepSeek Harness",
   codex: "Codex",
@@ -23,6 +43,7 @@ export const TOOL_NAMES: Record<ConnectionToolId, string> = {
   "claude-desktop": "Claude 桌面客户端",
   opencode: "OpenCode",
   gemini: "Gemini CLI",
+  agy: "Antigravity CLI",
 };
 
 /** Output-image models are separate from Codex conversation/image-input models. */
@@ -141,7 +162,8 @@ export function applyConnectionContext(
   input: ConnectionContextDraft,
   base?: ConnectionContextDraft,
 ): Provider {
-  if (app === "claude-desktop" || app === "dsh") return previous;
+  if (app === "claude-desktop" || app === "dsh" || app === "agy")
+    return previous;
   const changed = (value: unknown, old: unknown) => !base || value !== old;
   const contextChanged =
     changed(input.window, base?.window) ||
@@ -275,6 +297,9 @@ export function readConnection(
   app: ConnectionToolId,
 ): ConnectionDraft {
   const c = p.settingsConfig;
+  const agyGateway =
+    app === "agy" &&
+    (p.meta?.apiFormat === "openai_chat" || !!p.meta?.osirBinding);
   const d = app === "codex" ? parse(c.config || "") : {};
   const table = (
     d.model_providers as Record<string, Record<string, unknown>> | undefined
@@ -285,8 +310,10 @@ export function readConnection(
     baseUrl: String(
       app === "codex"
         ? table?.base_url || d.base_url || ""
-        : app === "opencode" || app === "dsh"
-          ? c.options?.baseURL || ""
+        : app === "opencode" || app === "dsh" || agyGateway
+          ? c.options?.baseURL ||
+            (agyGateway ? c.env?.GOOGLE_GEMINI_BASE_URL : "") ||
+            ""
           : c.env?.[
               app === "claude" || app === "claude-desktop"
                 ? "ANTHROPIC_BASE_URL"
@@ -296,7 +323,7 @@ export function readConnection(
     apiKey: String(
       app === "codex"
         ? c.auth?.OPENAI_API_KEY || ""
-        : app === "opencode" || app === "dsh"
+        : app === "opencode" || app === "dsh" || agyGateway
           ? c.options?.apiKey || ""
           : c.env?.[
               app === "claude" || app === "claude-desktop"
@@ -309,23 +336,25 @@ export function readConnection(
         ? d.model || ""
         : app === "opencode" || app === "dsh"
           ? c.defaultModel || Object.keys(c.models || {})[0] || ""
-          : app === "gemini"
+          : usesProviderModelCatalog(app)
             ? c.env?.GEMINI_MODEL || c.config?.model?.name || ""
             : c.env?.ANTHROPIC_MODEL || "",
     ),
     protocol:
-      (app === "dsh"
-        ? (
-            {
-              "openai-completions": "openai_chat",
-              "openai-responses": "openai_responses",
-              "anthropic-messages": "anthropic",
-            } as const
-          )[c.api as "openai-completions"]
-        : (p.meta?.apiFormat as ConnectionDraft["protocol"])) ||
+      (agyGateway
+        ? "openai_chat"
+        : app === "dsh"
+          ? (
+              {
+                "openai-completions": "openai_chat",
+                "openai-responses": "openai_responses",
+                "anthropic-messages": "anthropic",
+              } as const
+            )[c.api as "openai-completions"]
+          : (p.meta?.apiFormat as ConnectionDraft["protocol"])) ||
       (app === "claude" || app === "claude-desktop"
         ? "anthropic"
-        : app === "gemini"
+        : usesProviderModelCatalog(app)
           ? "gemini_native"
           : app === "codex"
             ? "openai_responses"
@@ -463,6 +492,15 @@ export function buildConnection(
     c.npm = c.npm || "@ai-sdk/openai-compatible";
     c.options = { ...c.options, baseURL: baseUrl, apiKey };
     c.models = { ...c.models, [model]: c.models?.[model] || { name: model } };
+  } else if (app === "agy" && input.protocol === "openai_chat") {
+    const models = catalog ?? modelNames(p, app);
+    if (![...models, model].every((id) => isAgyGatewayModel(id)))
+      throw new Error("请选择 Antigravity CLI 支持的对话模型。");
+    c.options = { ...c.options, baseURL: baseUrl, apiKey };
+    delete c.env?.GOOGLE_GEMINI_BASE_URL;
+    delete c.env?.GEMINI_API_KEY;
+    p.meta = { ...p.meta, apiFormat: "openai_chat" };
+    setGeminiModels(p, models, model);
   } else {
     c.env = { ...c.env };
     if (app === "claude" || app === "claude-desktop") {
@@ -496,14 +534,14 @@ export function buildConnection(
     } else {
       c.env.GOOGLE_GEMINI_BASE_URL = baseUrl;
       c.env.GEMINI_API_KEY = apiKey;
-      setGeminiModels(p, catalog ?? modelNames(p, "gemini"), model);
+      setGeminiModels(p, catalog ?? modelNames(p, app), model);
     }
   }
   return p;
 }
 export function modelNames(p: Provider, app: ConnectionToolId): string[] {
   const list =
-    app === "codex" || app === "gemini"
+    app === "codex" || usesProviderModelCatalog(app)
       ? p.settingsConfig.modelCatalog?.models?.map(
           (x: { model: string }) => x.model,
         )

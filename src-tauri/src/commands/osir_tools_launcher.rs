@@ -315,69 +315,14 @@ fn plain_launch(id: &str) -> ProviderLaunch {
     }
 }
 
-/// Agy is launch-scoped in CC Switch: reuse an existing private profile, but
-/// never invoke prepare_launch (which can create or rewrite that profile).
-fn agy_launch(
-    row: Option<&crate::provider::Provider>,
-    profile: Option<&Path>,
-) -> Result<ProviderLaunch, String> {
-    let mut launch = plain_launch("agy");
-    for key in [
-        "GEMINI_API_KEY",
-        "GOOGLE_API_KEY",
-        "GOOGLE_GEMINI_BASE_URL",
-        "GEMINI_MODEL",
-    ] {
-        set_env(&mut launch, key, None);
-    }
+fn agy_launch(row: Option<&crate::provider::Provider>) -> Result<ProviderLaunch, String> {
     let Some(row) = row else {
-        return Ok(launch);
+        return Ok(plain_launch("agy"));
     };
-    let string = |pointer: &str| -> Result<Option<String>, String> {
-        match row.settings_config.pointer(pointer) {
-            None | Some(serde_json::Value::Null) => Ok(None),
-            Some(serde_json::Value::String(value)) if !value.chars().any(char::is_control) => {
-                Ok((!value.trim().is_empty()).then(|| value.clone()))
-            }
-            _ => Err(CONFIG_UNREADABLE.into()),
-        }
-    };
-    let model = string("/config/model/name")?.or(string("/env/GEMINI_MODEL")?);
-    let official = crate::services::provider::agy_direct::is_official(row);
-    let key = if official {
-        None
-    } else {
-        string("/env/GEMINI_API_KEY")?
-    };
-    let endpoint = if official {
-        None
-    } else {
-        string("/env/GOOGLE_GEMINI_BASE_URL")?
-    };
-    if let Some(key) = key {
-        let endpoint = endpoint.ok_or(CONFIG_MISSING)?;
-        let directory = profile.filter(|p| p.is_dir()).ok_or(CONFIG_MISSING)?;
-        let settings = read_claude_settings(&directory.join("antigravity-cli/settings.json"))?
-            .ok_or(CONFIG_MISSING)?;
-        if settings
-            .get("modelProvider")
-            .and_then(serde_json::Value::as_str)
-            != Some("gemini")
-            || settings.get("model").and_then(serde_json::Value::as_str) != model.as_deref()
-        {
-            return Err(CONFIG_CHANGED.into());
-        }
-        launch
-            .args
-            .push(format!("--gemini_dir={}", path_value(directory)?));
-        set_env(&mut launch, "GEMINI_API_KEY", Some(key));
-        set_env(&mut launch, "GOOGLE_GEMINI_BASE_URL", Some(endpoint));
-    } else {
-        if endpoint.is_some() {
-            return Err(CONFIG_MISSING.into());
-        }
-        if let Some(model) = model {
-            launch.args.push(format!("--model={model}"));
+    let mut launch = agy_terminal_launch(row)?;
+    for &name in crate::services::provider::agy_direct::GATEWAY_ENV {
+        if !launch.env.iter().any(|(existing, _)| *existing == name) {
+            launch.env.push((name, None));
         }
     }
     Ok(launch)
@@ -508,12 +453,7 @@ pub(super) async fn launch_with_resume(
                 )?;
             opencode_launch(&crate::opencode_config::get_opencode_dir(), &path)?
         }
-        AppType::Agy => {
-            let profile = row
-                .as_ref()
-                .map(|row| crate::agy_config::key_profile_dir(&row.id));
-            agy_launch(row.as_ref(), profile.as_deref())?
-        }
+        AppType::Agy => agy_launch(row.as_ref())?,
         _ => extra_native_launch(id)?,
     };
     let endpoints = if mode.as_ref().is_some_and(|mode| mode.is_proxy()) {
@@ -540,6 +480,25 @@ pub(super) async fn launch_with_resume(
         }),
     )?;
     launch.program = path_value(&executable)?;
+    #[cfg(windows)]
+    if matches!(app, AppType::Agy | AppType::Claude | AppType::Gemini) {
+        const SELECTED_TOOL: &str = "OSIR_SELECTED_TOOL";
+        let arguments = launch
+            .batch_command
+            .strip_prefix(id)
+            .ok_or(CONFIG_UNREADABLE)?;
+        launch.batch_command = if is_windows_command_script(&executable) {
+            // CALL returns to the launcher for cleanup. Delay path expansion until
+            // CALL's second pass so a literal percent in the install path survives.
+            format!("call \"%%{SELECTED_TOOL}%%\"{arguments}")
+        } else {
+            format!("\"%{SELECTED_TOOL}%\"{arguments}")
+        };
+        launch.batch_vars.push((
+            SELECTED_TOOL,
+            path_value(&windows_shell_compatible_path(&executable))?,
+        ));
+    }
     let home = crate::config::get_home_dir();
     // Configuration HOME and project cwd are deliberately independent.
     current_configuration_home(&mut launch, &home, crate::distribution::is_isolated())?;
@@ -603,10 +562,8 @@ fn script(
         .join(" ");
     let remove = format!("/bin/rm -f -- {cleanup}");
     let env_path = shell_single_quote(&env_path.to_string_lossy());
-    let command = unix_launch_command(launch);
-    let command = command
-        .strip_prefix("env ")
-        .map_or(command.clone(), |rest| format!("/usr/bin/env {rest}"));
+    let environment = unix_launch_environment(launch);
+    let command = unix_launch_invocation(launch);
     let (setup, finish, started, command) = if let Some(receipt) = receipt_path {
         (
             format!(
@@ -620,7 +577,7 @@ fn script(
     } else {
         (String::new(), remove, "", command)
     };
-    format!("#!/bin/sh\numask 077\n{setup}trap {} EXIT\nset -a\n. {env_path}\nset +a\n/bin/rm -f -- {env_path}\ncd {} || exit 1\nprintf '%s\\n' {}\n{started}{command}\nstatus=$?\nprintf '\\n%s %s\\n' '工具已退出，退出码：' \"$status\"\nexit \"$status\"\n", shell_single_quote(&finish), shell_single_quote(&directory.to_string_lossy()), shell_single_quote(launch.title))
+    format!("#!/bin/sh\numask 077\n{setup}trap {} EXIT\n[ -r {env_path} ] || exit 1\n. {env_path} || exit 1\n/bin/rm -f -- {env_path}\n{environment}cd {} || exit 1\nprintf '%s\\n' {}\n{started}{command}\nstatus=$?\nprintf '\\n%s %s\\n' '工具已退出，退出码：' \"$status\"\nexit \"$status\"\n", shell_single_quote(&finish), shell_single_quote(&directory.to_string_lossy()), shell_single_quote(launch.title))
 }
 
 fn launch_terminal(launch: &ProviderLaunch, directory: &Path) -> Result<CliLaunchReceipt, String> {

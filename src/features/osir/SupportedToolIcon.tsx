@@ -16,7 +16,6 @@ const providerIcons = {
   pi: "pi",
   mcode: "minimax",
   kimi: "kimi",
-  agy: "antigravity",
   omp: "omp",
   dsh: "deepseek",
 } satisfies Record<
@@ -27,6 +26,7 @@ const providerIcons = {
     | "claude-desktop"
     | "opencode"
     | "gemini"
+    | "agy"
     | "openclaw"
     | "workbuddy"
   >,

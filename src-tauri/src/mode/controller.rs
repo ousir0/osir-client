@@ -900,12 +900,12 @@ pub(crate) async fn lock_settled(
     Ok(guard)
 }
 
-/// 同步代码里用的 [`lock_settled`]。没有路由模式的应用没有模式可以被并发改掉，不拿锁。
+/// 同步代码里用的 [`lock_settled`]。Agy 的供应商选择也与启动及供应商编辑共用此锁。
 pub(crate) fn lock_settled_blocking(
     state: &AppState,
     app: &AppType,
 ) -> Result<Option<OwnedMutexGuard<()>>, AppError> {
-    if !app.has_route_mode() {
+    if !app.has_route_mode() && app != &AppType::Agy {
         return Ok(None);
     }
     futures::executor::block_on(lock_settled(state, app)).map(Some)
@@ -1137,6 +1137,26 @@ fn is_osir_connection(provider: &Provider) -> bool {
 }
 
 fn connection_mode_locked(state: &AppState, app: &AppType) -> Result<ConnectionModeView, String> {
+    if app == &AppType::Agy {
+        let active = current::direct_provider(&state.db, app).map_err(err)?;
+        return Ok(ConnectionModeView {
+            mode: if active
+                .as_ref()
+                .is_some_and(|row| !crate::services::provider::agy_direct::is_official(row))
+            {
+                "api_key"
+            } else {
+                "native"
+            },
+            can_restore_native: true,
+            reason: None,
+            native_configuration: Some(if crate::agy_config::read_live_settings().is_ok() {
+                NativeConfiguration::local("available")
+            } else {
+                NativeConfiguration::unknown()
+            }),
+        });
+    }
     if !matches!(
         app,
         AppType::Codex | AppType::Claude | AppType::Gemini | AppType::ClaudeDesktop
@@ -1302,6 +1322,25 @@ pub async fn set_connection_mode_with_model(
     aggregation: bool,
     model_id: Option<&str>,
 ) -> Result<ConnectionModeView, String> {
+    if app == &AppType::Agy {
+        let _guard = lock_settled(state, app).await.map_err(err)?;
+        let row = match mode {
+            "native" => None,
+            "api_key" | "osir_api" => {
+                let id = provider_id.ok_or("请选择已保存的连接")?;
+                let row = provider(state, app, id)?.ok_or("连接不存在")?;
+                if crate::services::provider::agy_direct::is_official(&row) {
+                    return Err("请选择 API 连接".into());
+                }
+                crate::services::provider::agy_direct::check_selection(&row).map_err(err)?;
+                Some(row)
+            }
+            _ => return Err("连接方式无效".into()),
+        };
+        crate::settings::set_current_provider(app, row.as_ref().map(|row| row.id.as_str()))
+            .map_err(|_| "无法保存 Antigravity CLI 的连接选择".to_string())?;
+        return connection_mode_locked(state, app);
+    }
     if matches!(app, AppType::OpenCode) {
         {
             let _guard = lock_settled(state, app)
@@ -3116,6 +3155,66 @@ mod mode_tests {
     use std::fs;
     use std::sync::Arc;
     use tempfile::TempDir;
+
+    #[tokio::test]
+    #[serial]
+    async fn agy_selects_saved_providers_and_restores_native_without_writing_settings() {
+        let _home = Home::new();
+        let app = AppType::Agy;
+        let path = crate::agy_config::settings_path();
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let before = br#"{"modelProvider":"gemini","model":{"name":"native"}}"#;
+        fs::write(&path, before).unwrap();
+        let state = state_with(app.clone(), &[], "").await;
+        for id in ["first", "second"] {
+            let mut row = Provider::with_id(
+                id.into(),
+                id.into(),
+                json!({"options":{"apiKey":"fixture","baseURL":"https://fixture.invalid/v1"},
+                    "config":{"model":{"name":id}}}),
+                None,
+            );
+            row.meta = Some(crate::provider::ProviderMeta {
+                api_format: Some("openai_chat".into()),
+                ..Default::default()
+            });
+            assert!(ProviderService::add(&state, app.clone(), row, false).unwrap());
+            let view = set_connection_mode(&state, &app, "api_key", Some(id), false)
+                .await
+                .unwrap();
+            assert_eq!(view.mode, "api_key");
+            assert_eq!(
+                current::direct_provider(&state.db, &app)
+                    .unwrap()
+                    .unwrap()
+                    .id,
+                id
+            );
+        }
+        assert!(
+            set_connection_mode(&state, &app, "api_key", Some("missing"), false)
+                .await
+                .is_err()
+        );
+        assert_eq!(
+            current::direct_provider(&state.db, &app)
+                .unwrap()
+                .unwrap()
+                .id,
+            "second"
+        );
+        // An older shared database can still contain a current flag.
+        state
+            .db
+            .set_current_provider(app.as_str(), "first")
+            .unwrap();
+        let view = set_connection_mode(&state, &app, "native", None, false)
+            .await
+            .unwrap();
+        assert_eq!(view.mode, "native");
+        assert!(current::direct_provider(&state.db, &app).unwrap().is_none());
+        assert_eq!(fs::read(path).unwrap(), before);
+    }
 
     #[tokio::test]
     #[serial]
