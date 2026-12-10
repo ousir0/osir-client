@@ -231,5 +231,6 @@ finally:
         run("sudo", "-n", "dscacheutil", "-flushcache")
     if installed_ca:
         stage("Removing the disposable feed CA")
-        run("sudo", "-n", "security", "remove-trusted-cert", "-d", ca)
-        run("sudo", "-n", "security", "delete-certificate", "-Z", ca_hash, keychain)
+        # The admin trust-settings removal can prompt in the runner's login session.
+        # Remove the uniquely generated anchor by fingerprint. The hosted VM is discarded.
+        run("sudo", "-n", "security", "delete-certificate", "-Z", ca_hash, keychain, timeout=20)
