@@ -78,11 +78,11 @@ jobs:
         run: |
           if ($env:ORIGINAL_RUN -notmatch '^[0-9]+$' -or $env:ORIGINAL_ARTIFACT -notmatch '^osir-ci-0\.1\.13-prod-windows-x64-[0-9]+-[0-9]+$') { throw 'Invalid artifact identity' }
           $run = gh api "repos/$env:GITHUB_REPOSITORY/actions/runs/$env:ORIGINAL_RUN" | ConvertFrom-Json
-          if ($LASTEXITCODE -ne 0 -or $run.head_sha -ne 'ae1178a8646470e1d017c6b2ed91c655740086c7' -or $run.event -ne 'workflow_dispatch' -or $run.head_branch -ne 'codex/release-build') { throw 'Unexpected build provenance' }
+          if ($LASTEXITCODE -ne 0 -or $run.head_sha -ne '9d97626db02995750d34faa1918da70537113808' -or $run.event -ne 'workflow_dispatch' -or $run.head_branch -ne 'codex/release-build') { throw 'Unexpected build provenance' }
           if ($env:ORIGINAL_ARTIFACT -ne "osir-ci-0.1.13-prod-windows-x64-$($run.id)-$($run.run_attempt)") { throw 'Artifact is from a different attempt' }
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
         with:
-          ref: ae1178a8646470e1d017c6b2ed91c655740086c7
+          ref: 9d97626db02995750d34faa1918da70537113808
           persist-credentials: false
           sparse-checkout: src-tauri/src/database/upstream_v31_schema.sql
           sparse-checkout-cone-mode: false
@@ -103,6 +103,10 @@ jobs:
           TEST_SCENARIO: ${{ matrix.scenario }}
           BASELINE_PREFLIGHT_ONLY: ${{ inputs.baseline_preflight_only }}
         run: |
+          if ($env:BASELINE_PREFLIGHT_ONLY -eq 'true' -and $env:TEST_SCENARIO -eq 'healthy-node') {
+            & ./harness/diagnostics/client-update-013/claude-preflight.ps1
+            exit
+          }
           & ./harness/diagnostics/client-update-013/windows.ps1 -Scenario $env:TEST_SCENARIO -Candidate ./candidate -Schema ./frozen/src-tauri/src/database/upstream_v31_schema.sql -OriginalRun $env:ORIGINAL_RUN -BaselinePreflight:($env:BASELINE_PREFLIGHT_ONLY -eq 'true')
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         if: always()
@@ -130,7 +134,7 @@ jobs:
           path: harness
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
         with:
-          ref: ae1178a8646470e1d017c6b2ed91c655740086c7
+          ref: 9d97626db02995750d34faa1918da70537113808
           persist-credentials: false
           sparse-checkout: src-tauri/src/database/upstream_v31_schema.sql
           sparse-checkout-cone-mode: false
@@ -142,8 +146,8 @@ jobs:
           DRAFT_TAG: ${{ inputs.macos_draft_tag }}
           ARCH: ${{ matrix.arch }}
         run: |
-          [[ "$DRAFT_TAG" =~ ^ci-osir-updater-013-ae1178a-[0-9]+$ ]]
-          [[ "$(gh release view "$DRAFT_TAG" -R "$GITHUB_REPOSITORY" --json isDraft,targetCommitish --jq '[.isDraft,.targetCommitish]|@tsv')" == $'true\tae1178a8646470e1d017c6b2ed91c655740086c7' ]]
+          [[ "$DRAFT_TAG" =~ ^ci-osir-updater-013-9d97626-[0-9]+$ ]]
+          [[ "$(gh release view "$DRAFT_TAG" -R "$GITHUB_REPOSITORY" --json isDraft,targetCommitish --jq '[.isDraft,.targetCommitish]|@tsv')" == $'true\t9d97626db02995750d34faa1918da70537113808' ]]
           name="OSIR-Client-prod-0.1.13-$ARCH-apple-darwin.app.tar.gz"
           mkdir candidate
           gh release download "$DRAFT_TAG" -R "$GITHUB_REPOSITORY" -D candidate \
