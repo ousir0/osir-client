@@ -57,4 +57,6 @@ context.minimum_version = ssl.TLSVersion.TLSv1_2
 context.load_cert_chain(root / "server.pem", root / "server-key.pem")
 with ThreadingHTTPServer(("127.0.0.1", 443), Handler) as server:
     server.socket = context.wrap_socket(server.socket, server_side=True)
+    if sys.platform == "darwin":
+        (root / "feed.pid").write_text(f"{os.getpid()}\n")
     server.serve_forever()

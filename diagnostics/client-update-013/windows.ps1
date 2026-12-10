@@ -79,6 +79,14 @@ function Stop-App {
             if (-not $_.WaitForExit(15000)) { throw 'The owned desktop process did not exit' }
         }
 }
+function Invoke-Certutil([string]$Arguments) {
+    $process = Start-Process -FilePath "$env:WINDIR/System32/certutil.exe" -ArgumentList $Arguments -PassThru -NoNewWindow
+    if (-not $process.WaitForExit(20000)) {
+        Stop-Process -Id $process.Id -Force -ErrorAction SilentlyContinue
+        throw 'Windows certificate store command exceeded 20 seconds'
+    }
+    if ($process.ExitCode -ne 0) { throw "Windows certificate store command failed with exit code $($process.ExitCode)" }
+}
 function Start-TestFeed {
     Write-Host 'Starting the isolated updater feed'
     $openssl = @(
@@ -103,23 +111,32 @@ function Start-TestFeed {
     $der = Join-Path $root 'ca.cer'
     & $openssl x509 -in $rootCert -outform der -out $der
     if ($LASTEXITCODE -ne 0) { throw 'Could not export runner CA' }
-    $script:certificate = Import-Certificate -FilePath $der -CertStoreLocation 'Cert:\CurrentUser\Root'
+    Write-Host 'Trusting the disposable feed CA in the runner machine store'
+    $script:certificateThumbprint = (Get-FileHash -LiteralPath $der -Algorithm SHA1).Hash
+    Invoke-Certutil ('-f -addstore Root "' + $der + '"')
+    $script:certificateInstalled = $true
+    Write-Host 'Routing the updater hostname to the disposable loopback feed'
     $script:hostsBytes = [IO.File]::ReadAllBytes($hostsPath)
     [IO.File]::AppendAllText($hostsPath, "`r`n127.0.0.1 osirclaw.com`r`n", [Text.Encoding]::ASCII)
     Clear-DnsClientCache
+    Write-Host 'Launching the local HTTPS server'
     $log = Join-Path $out 'feed.log'
-    $script:feedProcess = Start-Process python -ArgumentList @(
+    $python = (Get-Command python.exe -CommandType Application -ErrorAction Stop | Select-Object -First 1).Source
+    $script:feedProcess = Start-Process -FilePath $python -ArgumentList @(
         '-u', ('"' + (Join-Path $PSScriptRoot 'local-feed.py') + '"'),
         ('"' + $root + '"'), ('"' + $setup + '"')
     ) -PassThru -RedirectStandardError $log -RedirectStandardOutput (Join-Path $out 'feed-transfers.log')
-    for ($attempt=0; $attempt -lt 25; $attempt++) {
+    Write-Host "Checking HTTPS feed readiness for PID $($feedProcess.Id)"
+    $lastFeedError = 'No matching response'
+    for ($attempt=0; $attempt -lt 12; $attempt++) {
         if ($feedProcess.HasExited) { throw 'Loopback feed failed to start' }
         try {
-            $feed = Invoke-RestMethod -Uri 'https://osirclaw.com/api/v1/osir-client/updater/prod.json' -TimeoutSec 4
+            $feed = Invoke-RestMethod -Uri 'https://osirclaw.com/api/v1/osir-client/updater/prod.json' -NoProxy -TimeoutSec 5
             if ($feed.version -eq '0.1.13' -and $feed.platforms.'windows-x86_64'.signature -ceq $env:UPDATER_SIGNATURE) { return }
-        } catch { Start-Sleep -Seconds 1 }
+        } catch { $lastFeedError = $_.Exception.Message }
+        Start-Sleep -Seconds 1
     }
-    throw 'Could not reach the isolated feed with normal HTTPS validation'
+    throw "Could not reach the isolated feed with normal HTTPS validation. $lastFeedError"
 }
 $listener = [Net.Sockets.TcpListener]::new([Net.IPAddress]::Loopback,0)
 $listener.Start()
@@ -129,7 +146,8 @@ $key = [Microsoft.Win32.Registry]::LocalMachine.CreateSubKey('SOFTWARE\Policies\
 $owned = @()
 $hostsPath = Join-Path $env:WINDIR 'System32/drivers/etc/hosts'
 $hostsBytes = $null
-$certificate = $null
+$certificateThumbprint = $null
+$certificateInstalled = $false
 $feedProcess = $null
 try {
     foreach ($id in @('osir_client.exe', 'com.osir.client')) {
@@ -161,6 +179,7 @@ try {
         if ($BaselinePreflight) {
             $setup = $baseline
             $env:OSIR_BASELINE_PREFLIGHT = '1'
+            $env:UPDATER_SIGNATURE = 'YWNjZXB0YW5jZQ=='
         }
         Start-TestFeed
         $old = Start-Process $exe -PassThru
@@ -211,5 +230,8 @@ try {
     $key.Dispose()
     if ($feedProcess -and -not $feedProcess.HasExited) { Stop-Process -Id $feedProcess.Id }
     if ($hostsBytes) { [IO.File]::WriteAllBytes($hostsPath, $hostsBytes); Clear-DnsClientCache }
-    if ($certificate) { Remove-Item -LiteralPath "Cert:\CurrentUser\Root\$($certificate.Thumbprint)" }
+    if ($certificateInstalled) {
+        Write-Host 'Removing the disposable feed CA'
+        Invoke-Certutil "-delstore Root $certificateThumbprint"
+    }
 }

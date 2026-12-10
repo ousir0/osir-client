@@ -216,10 +216,20 @@ finally:
     terminate(baseline)
     if new_pid and window(new_pid):
         os.kill(new_pid, signal.SIGTERM)
-    terminate(feed_proc)
+    if feed_proc and feed_proc.poll() is None:
+        stage("Stopping the privileged HTTPS server")
+        feed_pid = root / "feed.pid"
+        if feed_pid.exists():
+            pid = int(feed_pid.read_text())
+            run("sudo", "-n", "kill", "-TERM", str(pid))
+            feed_proc.wait(timeout=15)
+        else:
+            terminate(feed_proc)
     if rewrote_hosts:
+        stage("Restoring the hosts file")
         run("sudo", "-n", "tee", hosts, input=original_hosts, stdout=subprocess.DEVNULL)
         run("sudo", "-n", "dscacheutil", "-flushcache")
     if installed_ca:
+        stage("Removing the disposable feed CA")
         run("sudo", "-n", "security", "remove-trusted-cert", "-d", ca)
         run("sudo", "-n", "security", "delete-certificate", "-Z", ca_hash, keychain)
