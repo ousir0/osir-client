@@ -50,9 +50,9 @@ archive = root / "baseline.tar.gz"
 base_release = "prod-0.1.12.build.1"
 objects = "https://osirvedio.cn-nb1.rains3.com/osir-client/releases"
 stage(f"Downloading the production {arch} baseline")
-run("curl", "--fail", "--silent", "--show-error", "--max-time", "180",
+run("curl", "--fail", "--silent", "--show-error", "--max-time", "420", "--speed-limit", "1024", "--speed-time", "90",
     "--output", archive, f"{objects}/{base_release}/OSIR-Client-{base_release}-{target}.app.tar.gz",
-    timeout=190)
+    timeout=430)
 assert hash_of(archive) == baseline_hash
 run("tar", "-xzf", archive, "-C", root)
 app = root / "OSIR Client.app"

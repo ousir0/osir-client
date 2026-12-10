@@ -164,7 +164,7 @@ try {
     } else {
         $baseline = Join-Path $root 'baseline.exe'
         $archive = 'https://osirvedio.cn-nb1.rains3.com/osir-client/releases/prod-0.1.12.build.1/OSIR-Client-prod-0.1.12.build.1-x86_64-pc-windows-msvc-setup.exe'
-        & curl.exe --fail --max-time 180 --output $baseline $archive
+        & curl.exe --fail --max-time 420 --speed-limit 1024 --speed-time 90 --output $baseline $archive
         if ($LASTEXITCODE -ne 0 -or (Get-Item $baseline).Length -ne 16015606) {
             throw 'Could not download exact production baseline'
         }
