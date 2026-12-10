@@ -113,7 +113,7 @@ jobs:
           retention-days: 14
   macos:
     if: ${{ inputs.macos_only }}
-    runs-on: ${{ matrix.runner }}
+    runs-on: ${{ matrix.arch == 'aarch64' && 'macos-15' || 'macos-15-intel' }}
     timeout-minutes: 25
     permissions:
       contents: write
@@ -121,11 +121,6 @@ jobs:
       fail-fast: false
       matrix:
         scenario: [ordinary, schema31]
-        include:
-          - arch: aarch64
-            runner: macos-15
-          - arch: x86_64
-            runner: macos-15-intel
         arch: ${{ fromJSON(inputs.macos_arch == 'aarch64' && '["aarch64"]' || inputs.macos_arch == 'x86_64' && '["x86_64"]' || '["aarch64","x86_64"]') }}
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
