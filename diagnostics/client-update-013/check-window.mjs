@@ -26,7 +26,7 @@ async function connect(){
  throw Error('Shipped application renderer did not become available');
 }
 function call(method,params={},timeout=15000){return new Promise((r,j)=>{const id=++serial;const timer=setTimeout(()=>{pending.delete(id);j(Error('CDP request timed out'));},timeout);pending.set(id,row=>{clearTimeout(timer);pending.delete(id);row.error?j(Error(row.error.message)):r(row.result);});socket.send(JSON.stringify({id,method,params}));});}
-async function evaluate(expression, timeout){const row=await call('Runtime.evaluate',{expression,awaitPromise:true,returnByValue:true},timeout);assert.ok(!row.exceptionDetails,'Native IPC failed: '+String(row.exceptionDetails?.exception?.description??row.exceptionDetails?.text??'').slice(0,240));return row.result?.value;}
+async function evaluate(expression, timeout){const row=await call('Runtime.evaluate',{expression,awaitPromise:true,returnByValue:true},timeout);assert.ok(!row.exceptionDetails,'Native IPC failed: '+String(row.exceptionDetails?.exception?.value??row.exceptionDetails?.exception?.description??row.exceptionDetails?.text??'').slice(0,240));return row.result?.value;}
 try{
  await connect();
  let ready=false;

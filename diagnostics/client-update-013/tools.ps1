@@ -83,7 +83,44 @@ function Restore-ToolEnvironment {
 }
 
 function Confirm-ToolLifecycle {
-    Check-Window tools '0.1.13'
+    try {
+        Check-Window tools '0.1.13'
+    } catch {
+        Write-Host "Gemini global entry present: $(Test-Path $env:OSIR_TEST_GEMINI_GLOBAL)"
+        Write-Host "Gemini private entry present: $(Test-Path $env:OSIR_TEST_GEMINI_MANAGED)"
+        Write-Host "Claude native entry present: $(Test-Path $claudeNative)"
+        Write-Host "Git Bash explicit setting present: $([bool]$env:CLAUDE_CODE_GIT_BASH_PATH)"
+        $legacyPowerShell = Join-Path $env:WINDIR 'System32/WindowsPowerShell/v1.0/powershell.exe'
+        $installer = Join-Path $root 'claude-official-install.ps1'
+        try {
+            Invoke-WebRequest -Uri 'https://claude.ai/install.ps1' -OutFile $installer
+            $info = [Diagnostics.ProcessStartInfo]::new($legacyPowerShell)
+            $info.UseShellExecute = $false
+            $info.RedirectStandardOutput = $true
+            $info.RedirectStandardError = $true
+            foreach ($argument in @('-NoProfile','-NonInteractive','-ExecutionPolicy','Bypass','-File',$installer)) {
+                $info.ArgumentList.Add($argument)
+            }
+            $probe = [Diagnostics.Process]::Start($info)
+            try {
+                $stdout = $probe.StandardOutput.ReadToEndAsync()
+                $stderr = $probe.StandardError.ReadToEndAsync()
+                if ($probe.WaitForExit(120000)) {
+                    Write-Host "Independent official installer exit code: $($probe.ExitCode)"
+                    foreach ($stream in @($stdout.Result,$stderr.Result)) {
+                        ($stream -split '\r?\n' | Where-Object { $_ -match 'failed|error|security|Git Bash|install|HTTP|TLS|SSL|cannot' } |
+                            Select-Object -First 16) | ForEach-Object { Write-Host $_.Substring(0,[Math]::Min(240,$_.Length)) }
+                    }
+                } else {
+                    $probe.Kill($true)
+                    Write-Host 'Independent official installer timed out'
+                }
+            } finally { $probe.Dispose() }
+        } catch {
+            Write-Host "Independent official installer probe failed: $($_.Exception.GetType().Name)"
+        }
+        throw
+    }
     $result = Get-Content -LiteralPath (Join-Path $out 'tool-versions.json') -Raw | ConvertFrom-Json
     if ($Scenario -eq 'healthy-node') {
         if (Test-Path $geminiManaged) { throw 'Healthy npm was replaced instead of being reused' }
