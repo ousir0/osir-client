@@ -32,7 +32,7 @@ try{
  let ready=false;
  for(let i=0;i<90;i++){
   ready = await evaluate(`!!window.__TAURI_INTERNALS__?.invoke && (${mode === 'recovery'
-   ? "document.body.innerText.includes('v31') && document.body.innerText.includes('v26')"
+   ? "document.body?.innerText.includes('v31') && document.body.innerText.includes('v26')"
    : "!!document.querySelector('.osir-welcome-login')"})`);
   if(ready)break;await delay(1000);
  }
