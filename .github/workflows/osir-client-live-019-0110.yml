@@ -10,6 +10,11 @@ on:
         description: Unpublished draft containing the locally finalized Mac updater bytes
         required: false
         type: string
+      macos_arch:
+        description: Optionally test one macOS candidate architecture
+        default: both
+        type: choice
+        options: [both, aarch64, x86_64]
       windows_scenario:
         description: Optionally rerun one named Windows scenario
         required: false
@@ -121,7 +126,7 @@ jobs:
             runner: macos-15
           - arch: x86_64
             runner: macos-15-intel
-        arch: [aarch64, x86_64]
+        arch: ${{ fromJSON(inputs.macos_arch == 'aarch64' && '["aarch64"]' || inputs.macos_arch == 'x86_64' && '["x86_64"]' || '["aarch64","x86_64"]') }}
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
         with:
