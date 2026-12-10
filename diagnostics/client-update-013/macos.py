@@ -1,0 +1,208 @@
+"""Verify the signed auto-update in a clean GitHub-hosted macOS login session."""
+import hashlib
+import json
+import os
+from pathlib import Path
+import plistlib
+import re
+import signal
+import sqlite3
+import subprocess
+import sys
+import time
+
+
+def run(*args, **kwargs):
+    return subprocess.run(args, check=True, **kwargs)
+
+
+def hash_of(path):
+    with path.open("rb") as data:
+        return hashlib.file_digest(data, "sha256").hexdigest()
+
+
+assert sys.platform == "darwin" and os.environ.get("GITHUB_ACTIONS") == "true"
+arch, scenario, candidate_dir, schema = sys.argv[1:]
+assert arch in {"aarch64", "x86_64"} and scenario in {"ordinary", "schema31"}
+assert os.uname().machine == {"aarch64": "arm64", "x86_64": "x86_64"}[arch]
+platform = f"darwin-{arch}"
+baseline_hash = {
+    "aarch64": "f1691b6aa662f27e87dfd5f0cf1d7628c7799de8e12820127e5db258b081c533",
+    "x86_64": "062c49bd43c06474516f72937e753a8cf00f7cc38e51d157276b85f0576e85ac",
+}[arch]
+root = Path(os.environ["RUNNER_TEMP"]).resolve() / "osir-real-update"
+out = Path(os.environ["RUNNER_TEMP"]).resolve() / "osir-update-evidence"
+sources = Path(__file__).resolve().parent
+database = Path.home() / ".osir_client/osir_client.db"
+assert not database.parent.exists(), "Existing application data in runner profile"
+assert subprocess.run(["pgrep", "-x", "osir_client"]).returncode == 1, "Existing app process"
+root.mkdir(mode=0o700)
+out.mkdir(mode=0o700)
+
+preflight = candidate_dir == "-"
+target = f"{arch}-apple-darwin"
+archive = root / "baseline.tar.gz"
+base_release = "prod-0.1.12.build.1"
+objects = "https://osirvedio.cn-nb1.rains3.com/osir-client/releases"
+run("curl", "--fail", "--silent", "--show-error", "--max-time", "180",
+    "--output", archive, f"{objects}/{base_release}/OSIR-Client-{base_release}-{target}.app.tar.gz")
+assert hash_of(archive) == baseline_hash
+run("tar", "-xzf", archive, "-C", root)
+app = root / "OSIR Client.app"
+binary = app / "Contents/MacOS/osir_client"
+assert binary.is_file()
+run("codesign", "--verify", "--deep", "--strict", app)
+
+if preflight:
+    candidate = archive
+    signature = "YWNjZXB0YW5jZQ=="
+else:
+    files = Path(candidate_dir).resolve()
+    manifest = json.loads((files / f"manifest-{arch}.json").read_text())
+    assert (manifest["version"], manifest["channel"], manifest["target"]) == ("0.1.13", "prod", target)
+    provenance = manifest["sourceProvenance"]
+    assert provenance["git"]["head"] == "ae1178a8646470e1d017c6b2ed91c655740086c7"
+    assert provenance["sourceSha256"] == "9881b03abad12487dc23001fa49f546e52f7a8d0e484782151a9544ede02b936"
+    assert provenance["verifiedAtEnd"] is True
+    expected_archive = manifest["updaterArtifact"]
+    assert expected_archive["name"] == f"OSIR-Client-prod-0.1.13-{target}.app.tar.gz"
+    candidate = files / expected_archive["name"]
+    assert hash_of(candidate) == expected_archive["sha256"]
+    signature = candidate.with_name(candidate.name + ".sig").read_text().strip()
+    expected_exe = manifest["mainExecutableArtifact"]["sha256"]
+
+clicker, window_probe = (root / name for name in ("click", "probe"))
+run("swiftc", sources / "macos-click.swift", "-o", clicker)
+run("swiftc", sources / "macos-window.swift", "-o", window_probe)
+
+host = "osirclaw.com"
+ca = root / "ca.pem"
+ca_key = root / "ca-key.pem"
+server_key, server_cert, csr = (root / name for name in ("server-key.pem", "server.pem", "server.csr"))
+extensions = root / "extensions.cnf"
+ext_contents = f"subjectAltName=DNS:{host}\nextendedKeyUsage=serverAuth\nkeyUsage=digitalSignature,keyEncipherment\n"
+extensions.write_text(ext_contents)
+ca_config = root / "ca.cnf"
+ca_config.write_text("[req]\ndistinguished_name=dn\nx509_extensions=ca\nprompt=no\n"
+                     "[dn]\nCN=OSIR disposable update acceptance CA\n"
+                     "[ca]\nbasicConstraints=critical,CA:TRUE\nkeyUsage=critical,keyCertSign,cRLSign\n")
+run("openssl", "req", "-x509", "-newkey", "rsa:2048", "-sha256", "-nodes", "-days", "2",
+    "-config", ca_config, "-keyout", ca_key, "-out", ca)
+run("openssl", "req", "-new", "-newkey", "rsa:2048", "-nodes", "-subj", f"/CN={host}",
+    "-keyout", server_key, "-out", csr)
+run("openssl", "x509", "-req", "-sha256", "-days", "2", "-in", csr, "-CA", ca,
+    "-CAkey", ca_key, "-CAcreateserial", "-extfile", extensions, "-out", server_cert)
+keychain = "/Library/Keychains/System.keychain"
+ca_hash = run("openssl", "x509", "-noout", "-fingerprint", "-sha1", "-in", ca,
+              capture_output=True, text=True).stdout.strip().split("=", 1)[1].replace(":", "")
+assert re.fullmatch(r"[A-F0-9]{40}", ca_hash)
+hosts = Path("/etc/hosts")
+original_hosts = hosts.read_bytes()
+assert host.encode() not in original_hosts
+app_log = (out / "app.log").open("wb")
+feed_log = (out / "feed.log").open("wb")
+baseline = old = feed_proc = None
+new_pid = None
+installed_ca = rewrote_hosts = False
+
+
+def window(pid):
+    data = run(window_probe, str(pid), "com.osir.client", capture_output=True, text=True)
+    result = json.loads(data.stdout)
+    return result if result["bundlePath"] == str(app) and result["windows"] and not result["otherInstancePids"] else None
+
+
+def database_check(mode):
+    run(sys.executable, sources / "database.py", mode, database, schema, scenario)
+
+
+def terminate(process):
+    if process and process.poll() is None:
+        process.terminate()
+        process.wait(timeout=15)
+
+
+try:
+    if scenario == "ordinary":
+        baseline = subprocess.Popen([binary], stdout=app_log, stderr=app_log)
+        for _ in range(90):
+            assert baseline.poll() is None
+            if database.exists():
+                with sqlite3.connect(database.as_uri() + "?mode=ro", uri=True) as conn:
+                    if conn.execute("pragma user_version").fetchone() == (26,) and window(baseline.pid):
+                        break
+            time.sleep(1)
+        else:
+            raise AssertionError("The ordinary baseline did not initialize schema 26 and open a window")
+        terminate(baseline)
+    database_check("prepare")
+    run("sudo", "-n", "security", "add-trusted-cert", "-d", "-r", "trustRoot", "-k", keychain, ca)
+    installed_ca = True
+    run("sudo", "-n", "tee", "-a", hosts, input=f"\n127.0.0.1 {host}\n".encode(), stdout=subprocess.DEVNULL)
+    rewrote_hosts = True
+    run("sudo", "-n", "dscacheutil", "-flushcache")
+    feed_env = [
+        f"UPDATER_SIGNATURE={signature}",
+        f"OSIR_ACCEPTANCE_PLATFORM={platform}",
+        f"OSIR_BASELINE_PREFLIGHT={int(preflight)}",
+    ]
+    feed_proc = subprocess.Popen(
+        ["sudo", "-n", "env", *feed_env, sys.executable, sources / "local-feed.py", root, candidate],
+        stdout=feed_log, stderr=feed_log,
+    )
+    for _ in range(20):
+        assert feed_proc.poll() is None, "The isolated HTTPS feed stopped"
+        response = subprocess.run(
+            ["/usr/bin/curl", "--fail", "--silent", "--noproxy", "*", "--max-time", "4",
+             f"https://{host}/api/v1/osir-client/updater/prod.json"],
+            capture_output=True,
+        )
+        if response.returncode == 0 and json.loads(response.stdout)["version"] == "0.1.13":
+            break
+        time.sleep(1)
+    else:
+        raise AssertionError("The isolated feed failed normal HTTPS validation")
+    env = {name: value for name, value in os.environ.items() if not name.lower().endswith("_proxy")}
+    old = subprocess.Popen([binary], env=env, stdout=app_log, stderr=app_log)
+    ui = run(clicker, str(old.pid), app, scenario, "inspect" if preflight else "click",
+             capture_output=True, text=True, timeout=105)
+    report = {"passed": True, "scenario": scenario, "platform": platform, "fromVersion": "0.1.12+1",
+              "button": ui.stdout.strip(), "oldPid": old.pid, "realUiClick": not preflight}
+    if not preflight:
+        deadline = time.monotonic() + 420
+        while time.monotonic() < deadline:
+            if old.poll() is not None and binary.exists() and hash_of(binary) == expected_exe:
+                rows = run("ps", "-axo", "pid=,command=", capture_output=True, text=True).stdout.splitlines()
+                pids = [int(row.split(maxsplit=1)[0]) for row in rows
+                        if len(row.split(maxsplit=1)) == 2 and row.split(maxsplit=1)[1] == str(binary)]
+                if len(pids) == 1 and pids[0] != old.pid:
+                    new_pid = pids[0]
+                    result = window(new_pid)
+                    if result:
+                        break
+            time.sleep(1)
+        else:
+            raise AssertionError("The expected signed application did not replace and reopen at the test path")
+        assert "candidate fully sent" in (out / "feed.log").read_text()
+        with (app / "Contents/Info.plist").open("rb") as plist:
+            assert plistlib.load(plist)["CFBundleShortVersionString"] == "0.1.13"
+        run("codesign", "--verify", "--deep", "--strict", app)
+        database_check("verify")
+        (out / "updated-window.json").write_text(json.dumps(result, indent=2))
+        report.update(toVersion="0.1.13", newPid=new_pid, installedExecutableSha256=expected_exe,
+                      updaterSha256=hash_of(candidate), automaticRestart=True,
+                      sourceDatabaseBackupVerified=scenario == "schema31")
+    run("screencapture", "-x", out / "window.png")
+    (out / "result.json").write_text(json.dumps(report, indent=2))
+finally:
+    terminate(old)
+    terminate(baseline)
+    if new_pid and window(new_pid):
+        os.kill(new_pid, signal.SIGTERM)
+    terminate(feed_proc)
+    if rewrote_hosts:
+        run("sudo", "-n", "tee", hosts, input=original_hosts, stdout=subprocess.DEVNULL)
+        run("sudo", "-n", "dscacheutil", "-flushcache")
+    if installed_ca:
+        run("sudo", "-n", "security", "remove-trusted-cert", "-d", ca)
+        run("sudo", "-n", "security", "delete-certificate", "-Z", ca_hash, keychain)

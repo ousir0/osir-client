@@ -11,7 +11,9 @@ import sys
 root = Path(sys.argv[1])
 installer = Path(sys.argv[2])
 host = "osirclaw.com"
-candidate_path = "/acceptance/0.1.13/setup.exe"
+platform = os.environ.get("OSIR_ACCEPTANCE_PLATFORM", "windows-x86_64")
+candidate_name = "setup.exe" if platform == "windows-x86_64" else "candidate.app.tar.gz"
+candidate_path = f"/acceptance/0.1.13/{candidate_name}"
 signature = os.environ["UPDATER_SIGNATURE"]
 base64.b64decode(signature, validate=True)
 feed = json.dumps(
@@ -19,7 +21,7 @@ feed = json.dumps(
         "version": "0.1.13",
         "notes": "OSIR 0.1.13 acceptance",
         "platforms": {
-            "windows-x86_64": {
+            platform: {
                 "url": f"https://{host}{candidate_path}",
                 "signature": signature,
             }

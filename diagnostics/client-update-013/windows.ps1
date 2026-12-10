@@ -51,12 +51,18 @@ if ($setup) { Assert-Hash $setup $env:INSTALLER_SHA256 }
 New-Item -ItemType Directory $root,$out | Out-Null
 
 function Install-App([string]$Installer) {
-    $process = Start-Process -FilePath $Installer -ArgumentList ('/S /D=' + $install) -Wait -PassThru
+    Write-Host "Installing $([IO.Path]::GetFileName($Installer))"
+    $process = Start-Process -FilePath $Installer -ArgumentList ('/S /D=' + $install) -PassThru
+    if (-not $process.WaitForExit(180000)) {
+        Stop-Process -Id $process.Id -ErrorAction SilentlyContinue
+        throw 'NSIS installer did not exit in three minutes'
+    }
     if ($process.ExitCode -ne 0 -or -not (Test-Path $exe)) {
         throw "NSIS install failed with exit code $($process.ExitCode)"
     }
 }
 function Check-Window([string]$Mode, [string]$Version) {
+    Write-Host "Checking the $Mode screen on $Version"
     $driver = if (Test-Path Variable:nodeDriver) { $nodeDriver } else { 'node' }
     & $driver (Join-Path $PSScriptRoot 'check-window.mjs') $port $Mode $out $Version
     if ($LASTEXITCODE -ne 0) { throw "Shipped renderer check failed in $Mode" }
@@ -68,9 +74,13 @@ function Check-Database([string]$Mode) {
 function Stop-App {
     Get-Process osir_client -ErrorAction SilentlyContinue |
         Where-Object { $_.Path -eq $exe } |
-        ForEach-Object { Stop-Process -Id $_.Id; $_.WaitForExit() }
+        ForEach-Object {
+            Stop-Process -Id $_.Id
+            if (-not $_.WaitForExit(15000)) { throw 'The owned desktop process did not exit' }
+        }
 }
 function Start-TestFeed {
+    Write-Host 'Starting the isolated updater feed'
     $openssl = @(
         (Join-Path $env:ProgramFiles 'Git/usr/bin/openssl.exe'),
         (Join-Path $env:ProgramFiles 'Git/mingw64/bin/openssl.exe')
