@@ -2,6 +2,10 @@ name: OSIR 0.1.13 pre-release update acceptance
 on:
   workflow_dispatch:
     inputs:
+      baseline_preflight_only:
+        description: Verify the baseline update screens with a local test feed without clicking install
+        default: false
+        type: boolean
       windows_run:
         description: Original Windows build run
         required: true
@@ -32,7 +36,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        scenario: [ordinary, schema31, fresh, old-node, healthy-node]
+        scenario: ${{ fromJSON(inputs.baseline_preflight_only && '["ordinary","schema31"]' || '["ordinary","schema31","fresh","old-node","healthy-node"]') }}
     defaults:
       run:
         shell: pwsh
@@ -48,6 +52,7 @@ jobs:
           node-version: '22'
           package-manager-cache: false
       - name: Bind the package to the original frozen build
+        if: ${{ !inputs.baseline_preflight_only }}
         env:
           GH_TOKEN: ${{ github.token }}
           ORIGINAL_RUN: ${{ inputs.windows_run }}
@@ -65,6 +70,7 @@ jobs:
           sparse-checkout-cone-mode: false
           path: frozen
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        if: ${{ !inputs.baseline_preflight_only }}
         with:
           name: ${{ inputs.windows_artifact }}
           github-token: ${{ github.token }}
@@ -77,12 +83,13 @@ jobs:
           UPDATER_SIGNATURE: ${{ inputs.windows_signature }}
           ORIGINAL_RUN: ${{ inputs.windows_run }}
           TEST_SCENARIO: ${{ matrix.scenario }}
+          BASELINE_PREFLIGHT_ONLY: ${{ inputs.baseline_preflight_only }}
         run: |
-          & ./harness/diagnostics/client-update-013/windows.ps1 -Scenario $env:TEST_SCENARIO -Candidate ./candidate -Schema ./frozen/src-tauri/src/database/upstream_v31_schema.sql -OriginalRun $env:ORIGINAL_RUN
+          & ./harness/diagnostics/client-update-013/windows.ps1 -Scenario $env:TEST_SCENARIO -Candidate ./candidate -Schema ./frozen/src-tauri/src/database/upstream_v31_schema.sql -OriginalRun $env:ORIGINAL_RUN -BaselinePreflight:($env:BASELINE_PREFLIGHT_ONLY -eq 'true')
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         if: always()
         with:
-          name: osir-update-013-${{ matrix.scenario }}-${{ github.run_id }}-${{ github.run_attempt }}
+          name: osir-${{ inputs.baseline_preflight_only && 'baseline-preflight' || 'update' }}-013-${{ matrix.scenario }}-${{ github.run_id }}-${{ github.run_attempt }}
           path: ${{ runner.temp }}/osir-update-evidence
           if-no-files-found: warn
           retention-days: 14

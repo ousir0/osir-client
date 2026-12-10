@@ -2,7 +2,8 @@ param(
     [Parameter(Mandatory)][ValidateSet('ordinary','schema31','fresh','old-node','healthy-node')][string]$Scenario,
     [Parameter(Mandatory)][string]$Candidate,
     [Parameter(Mandatory)][string]$Schema,
-    [Parameter(Mandatory)][string]$OriginalRun
+    [Parameter(Mandatory)][string]$OriginalRun,
+    [switch]$BaselinePreflight
 )
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
@@ -19,28 +20,34 @@ $schemaFile = (Resolve-Path $Schema).Path
 if ((Test-Path $dbDir) -or (Get-Process osir_client -ErrorAction SilentlyContinue)) {
     throw 'Refusing to reuse application data or an existing desktop process'
 }
-if ($env:INSTALLER_SHA256 -cnotmatch '^[0-9a-f]{64}$' -or $env:EXECUTABLE_SHA256 -cnotmatch '^[0-9a-f]{64}$') {
+if ($BaselinePreflight -and $Scenario -notin @('ordinary', 'schema31')) {
+    throw 'The baseline preflight only supports update scenarios'
+}
+if (-not $BaselinePreflight -and ($env:INSTALLER_SHA256 -cnotmatch '^[0-9a-f]{64}$' -or $env:EXECUTABLE_SHA256 -cnotmatch '^[0-9a-f]{64}$')) {
     throw 'Finalized artifact checksums are required'
 }
-$manifestPath = Join-Path $Candidate 'build-manifest.json'
-$manifest = Get-Content -LiteralPath $manifestPath -Raw | ConvertFrom-Json
-if ($manifest.version -ne '0.1.13' -or $manifest.channel -ne 'prod' -or
-    $manifest.target -ne 'x86_64-pc-windows-msvc' -or
-    $manifest.sourceProvenance.sourceSha256 -ne '9881b03abad12487dc23001fa49f546e52f7a8d0e484782151a9544ede02b936' -or
-    $manifest.sourceProvenance.git.head -ne 'ae1178a8646470e1d017c6b2ed91c655740086c7' -or
-    $manifest.sourceProvenance.verifiedAtEnd -ne $true -or
-    $manifest.installerArtifact.sha256 -ne $env:INSTALLER_SHA256 -or
-    $manifest.mainExecutableArtifact.sha256 -ne $env:EXECUTABLE_SHA256 -or
-    $manifest.installerArtifact.name -ne 'OSIR-Client-prod-0.1.13-x86_64-pc-windows-msvc-setup.exe') {
-    throw 'Candidate manifest does not match local finalization'
+$setup = $null
+if (-not $BaselinePreflight) {
+    $manifestPath = Join-Path $Candidate 'build-manifest.json'
+    $manifest = Get-Content -LiteralPath $manifestPath -Raw | ConvertFrom-Json
+    if ($manifest.version -ne '0.1.13' -or $manifest.channel -ne 'prod' -or
+        $manifest.target -ne 'x86_64-pc-windows-msvc' -or
+        $manifest.sourceProvenance.sourceSha256 -ne '9881b03abad12487dc23001fa49f546e52f7a8d0e484782151a9544ede02b936' -or
+        $manifest.sourceProvenance.git.head -ne 'ae1178a8646470e1d017c6b2ed91c655740086c7' -or
+        $manifest.sourceProvenance.verifiedAtEnd -ne $true -or
+        $manifest.installerArtifact.sha256 -ne $env:INSTALLER_SHA256 -or
+        $manifest.mainExecutableArtifact.sha256 -ne $env:EXECUTABLE_SHA256 -or
+        $manifest.installerArtifact.name -ne 'OSIR-Client-prod-0.1.13-x86_64-pc-windows-msvc-setup.exe') {
+        throw 'Candidate manifest does not match local finalization'
+    }
+    $setup = (Resolve-Path (Join-Path $Candidate $manifest.installerArtifact.name)).Path
 }
-$setup = (Resolve-Path (Join-Path $Candidate $manifest.installerArtifact.name)).Path
 function Assert-Hash([string]$Path, [string]$Expected) {
     if ((Get-FileHash -LiteralPath $Path -Algorithm SHA256).Hash.ToLowerInvariant() -cne $Expected) {
         throw 'Artifact SHA-256 mismatch'
     }
 }
-Assert-Hash $setup $env:INSTALLER_SHA256
+if ($setup) { Assert-Hash $setup $env:INSTALLER_SHA256 }
 New-Item -ItemType Directory $root,$out | Out-Null
 
 function Install-App([string]$Installer) {
@@ -64,8 +71,11 @@ function Stop-App {
         ForEach-Object { Stop-Process -Id $_.Id; $_.WaitForExit() }
 }
 function Start-TestFeed {
-    $openssl = Join-Path $env:ProgramFiles 'Git/usr/bin/openssl.exe'
-    if (-not (Test-Path $openssl)) { throw 'Git for Windows OpenSSL is required' }
+    $openssl = @(
+        (Join-Path $env:ProgramFiles 'Git/usr/bin/openssl.exe'),
+        (Join-Path $env:ProgramFiles 'Git/mingw64/bin/openssl.exe')
+    ) | Where-Object { Test-Path $_ -PathType Leaf } | Select-Object -First 1
+    if (-not $openssl) { throw 'Git for Windows OpenSSL is required' }
     $rootCert = Join-Path $root 'ca.pem'
     $rootKey = Join-Path $root 'ca-key.pem'
     $serverKey = Join-Path $root 'server-key.pem'
@@ -138,11 +148,16 @@ try {
             Stop-App
         }
         Check-Database prepare
+        if ($BaselinePreflight) {
+            $setup = $baseline
+            $env:OSIR_BASELINE_PREFLIGHT = '1'
+        }
         Start-TestFeed
         $old = Start-Process $exe -PassThru
         $oldPid = $old.Id
         if ($Scenario -eq 'schema31') { Check-Window recovery '0.1.12+1' }
         else { Check-Window update '0.1.12+1' }
+        if ($BaselinePreflight) { return }
         $deadline = [DateTime]::UtcNow.AddMinutes(7)
         $next = $null
         while ([DateTime]::UtcNow -lt $deadline) {

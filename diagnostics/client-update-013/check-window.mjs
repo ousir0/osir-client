@@ -97,9 +97,13 @@ try{
   }
   assert.ok(ready,'Real update dialog did not offer installation');
   const before=await call('Page.captureScreenshot',{format:'png'});writeFileSync(join(directory,'updater-before.png'),Buffer.from(before.data,'base64'));
-  const clicked=await evaluate(`(()=>{const b=Array.from(document.querySelectorAll('button')).find(b=>${JSON.stringify(labels)}.includes(b.textContent.trim())&&!b.disabled);if(!b)return null;b.click();return b.textContent.trim();})()`);assert.ok(labels.includes(clicked));
-  writeFileSync(join(directory,'updater-click.json'),JSON.stringify({passed:true,version,realUiButton:clicked,time:new Date().toISOString()},null,2));
-  await delay(1000);
+  if (process.env.OSIR_BASELINE_PREFLIGHT === '1') {
+   writeFileSync(join(directory,'baseline-preflight.json'),JSON.stringify({passed:true,version,mode,updateButtonVisible:true,installedCandidate:false},null,2));
+  } else {
+   const clicked=await evaluate(`(()=>{const b=Array.from(document.querySelectorAll('button')).find(b=>${JSON.stringify(labels)}.includes(b.textContent.trim())&&!b.disabled);if(!b)return null;b.click();return b.textContent.trim();})()`);assert.ok(labels.includes(clicked));
+   writeFileSync(join(directory,'updater-click.json'),JSON.stringify({passed:true,version,realUiButton:clicked,time:new Date().toISOString()},null,2));
+   await delay(1000);
+  }
  }else{
   const state=await evaluate(`({ready:!!document.querySelector('.osir-welcome-login'),text:!document.querySelector('#root [role=alertdialog]')})`);
   assert.equal(state.ready,true);assert.equal(state.text,true);

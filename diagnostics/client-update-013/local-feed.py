@@ -38,7 +38,7 @@ class Handler(BaseHTTPRequestHandler):
             self.send_header("Content-Length", str(len(feed)))
             self.end_headers()
             self.wfile.write(feed)
-        elif self.path == candidate_path:
+        elif self.path == candidate_path and os.environ.get("OSIR_BASELINE_PREFLIGHT") != "1":
             self.send_response(200)
             self.send_header("Content-Type", "application/octet-stream")
             self.send_header("Content-Length", str(installer.stat().st_size))
