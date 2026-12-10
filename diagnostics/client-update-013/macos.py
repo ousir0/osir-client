@@ -13,7 +13,12 @@ import time
 
 
 def run(*args, **kwargs):
+    kwargs.setdefault("timeout", 45)
     return subprocess.run(args, check=True, **kwargs)
+
+
+def stage(message):
+    print(message, flush=True)
 
 
 def hash_of(path):
@@ -44,8 +49,10 @@ target = f"{arch}-apple-darwin"
 archive = root / "baseline.tar.gz"
 base_release = "prod-0.1.12.build.1"
 objects = "https://osirvedio.cn-nb1.rains3.com/osir-client/releases"
+stage(f"Downloading the production {arch} baseline")
 run("curl", "--fail", "--silent", "--show-error", "--max-time", "180",
-    "--output", archive, f"{objects}/{base_release}/OSIR-Client-{base_release}-{target}.app.tar.gz")
+    "--output", archive, f"{objects}/{base_release}/OSIR-Client-{base_release}-{target}.app.tar.gz",
+    timeout=190)
 assert hash_of(archive) == baseline_hash
 run("tar", "-xzf", archive, "-C", root)
 app = root / "OSIR Client.app"
@@ -72,6 +79,7 @@ else:
     expected_exe = manifest["mainExecutableArtifact"]["sha256"]
 
 clicker, window_probe = (root / name for name in ("click", "probe"))
+stage("Building the native UI probes")
 run("swiftc", sources / "macos-click.swift", "-o", clicker)
 run("swiftc", sources / "macos-window.swift", "-o", window_probe)
 
@@ -124,6 +132,7 @@ def terminate(process):
 
 try:
     if scenario == "ordinary":
+        stage("Opening the production baseline to initialize the database")
         baseline = subprocess.Popen([binary], stdout=app_log, stderr=app_log)
         for _ in range(90):
             assert baseline.poll() is None
@@ -136,6 +145,7 @@ try:
             raise AssertionError("The ordinary baseline did not initialize schema 26 and open a window")
         terminate(baseline)
     database_check("prepare")
+    stage("Trusting the isolated test feed's certificate")
     run("sudo", "-n", "security", "add-trusted-cert", "-d", "-r", "trustRoot", "-k", keychain, ca)
     installed_ca = True
     run("sudo", "-n", "tee", "-a", hosts, input=f"\n127.0.0.1 {host}\n".encode(), stdout=subprocess.DEVNULL)
@@ -162,13 +172,18 @@ try:
         time.sleep(1)
     else:
         raise AssertionError("The isolated feed failed normal HTTPS validation")
+    stage("Opening the production baseline and looking for the update button")
     env = {name: value for name, value in os.environ.items() if not name.lower().endswith("_proxy")}
     old = subprocess.Popen([binary], env=env, stdout=app_log, stderr=app_log)
-    ui = run(clicker, str(old.pid), app, scenario, "inspect" if preflight else "click",
-             capture_output=True, text=True, timeout=105)
+    try:
+        ui = run(clicker, str(old.pid), app, scenario, "inspect" if preflight else "click",
+                 capture_output=True, text=True, timeout=105)
+    except subprocess.CalledProcessError as error:
+        raise RuntimeError(error.stderr.strip()) from error
     report = {"passed": True, "scenario": scenario, "platform": platform, "fromVersion": "0.1.12+1",
               "button": ui.stdout.strip(), "oldPid": old.pid, "realUiClick": not preflight}
     if not preflight:
+        stage("Waiting for the signed application to install and reopen")
         deadline = time.monotonic() + 420
         while time.monotonic() < deadline:
             if old.poll() is not None and binary.exists() and hash_of(binary) == expected_exe:
@@ -194,7 +209,9 @@ try:
                       sourceDatabaseBackupVerified=scenario == "schema31")
     run("screencapture", "-x", out / "window.png")
     (out / "result.json").write_text(json.dumps(report, indent=2))
+    stage("Saved native updater evidence")
 finally:
+    stage("Stopping the test processes and restoring the runner's network settings")
     terminate(old)
     terminate(baseline)
     if new_pid and window(new_pid):
