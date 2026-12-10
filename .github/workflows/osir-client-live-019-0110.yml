@@ -1,0 +1,88 @@
+name: OSIR 0.1.13 pre-release update acceptance
+on:
+  workflow_dispatch:
+    inputs:
+      windows_run:
+        description: Original Windows build run
+        required: true
+        type: string
+      windows_artifact:
+        description: Exact artifact name from the original run
+        required: true
+        type: string
+      windows_sha256:
+        description: Windows installer SHA-256 from local finalization
+        required: true
+        type: string
+      windows_exe_sha256:
+        description: Main executable SHA-256 from local finalization
+        required: true
+        type: string
+      windows_signature:
+        description: Public Tauri signature from local finalization
+        required: true
+        type: string
+permissions:
+  contents: read
+  actions: read
+jobs:
+  windows:
+    runs-on: windows-2022
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        scenario: [ordinary, schema31, fresh, old-node, healthy-node]
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - run: git config --global core.autocrlf false
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          persist-credentials: false
+          sparse-checkout: diagnostics/client-update-013
+          path: harness
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38
+        with:
+          node-version: '22'
+          package-manager-cache: false
+      - name: Bind the package to the original frozen build
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ORIGINAL_RUN: ${{ inputs.windows_run }}
+          ORIGINAL_ARTIFACT: ${{ inputs.windows_artifact }}
+        run: |
+          if ($env:ORIGINAL_RUN -notmatch '^[0-9]+$' -or $env:ORIGINAL_ARTIFACT -notmatch '^osir-ci-0\.1\.13-prod-windows-x64-[0-9]+-[0-9]+$') { throw 'Invalid artifact identity' }
+          $run = gh api "repos/$env:GITHUB_REPOSITORY/actions/runs/$env:ORIGINAL_RUN" | ConvertFrom-Json
+          if ($LASTEXITCODE -ne 0 -or $run.head_sha -ne '0b916b73a551d5908542ac8ef594250a08a5362d' -or $run.event -ne 'workflow_dispatch' -or $run.head_branch -ne 'codex/release-build') { throw 'Unexpected build provenance' }
+          if ($env:ORIGINAL_ARTIFACT -ne "osir-ci-0.1.13-prod-windows-x64-$($run.id)-$($run.run_attempt)") { throw 'Artifact is from a different attempt' }
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          ref: 0b916b73a551d5908542ac8ef594250a08a5362d
+          persist-credentials: false
+          sparse-checkout: src-tauri/src/database/upstream_v31_schema.sql
+          sparse-checkout-cone-mode: false
+          path: frozen
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          name: ${{ inputs.windows_artifact }}
+          github-token: ${{ github.token }}
+          run-id: ${{ inputs.windows_run }}
+          path: candidate
+      - name: Drive the shipped Windows installer and update UI
+        env:
+          INSTALLER_SHA256: ${{ inputs.windows_sha256 }}
+          EXECUTABLE_SHA256: ${{ inputs.windows_exe_sha256 }}
+          UPDATER_SIGNATURE: ${{ inputs.windows_signature }}
+          ORIGINAL_RUN: ${{ inputs.windows_run }}
+          TEST_SCENARIO: ${{ matrix.scenario }}
+        run: |
+          & ./harness/diagnostics/client-update-013/windows.ps1 -Scenario $env:TEST_SCENARIO -Candidate ./candidate -Schema ./frozen/src-tauri/src/database/upstream_v31_schema.sql -OriginalRun $env:ORIGINAL_RUN
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        if: always()
+        with:
+          name: osir-update-013-${{ matrix.scenario }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/osir-update-evidence
+          if-no-files-found: warn
+          retention-days: 14
