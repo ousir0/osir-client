@@ -55,11 +55,11 @@ jobs:
         run: |
           if ($env:ORIGINAL_RUN -notmatch '^[0-9]+$' -or $env:ORIGINAL_ARTIFACT -notmatch '^osir-ci-0\.1\.13-prod-windows-x64-[0-9]+-[0-9]+$') { throw 'Invalid artifact identity' }
           $run = gh api "repos/$env:GITHUB_REPOSITORY/actions/runs/$env:ORIGINAL_RUN" | ConvertFrom-Json
-          if ($LASTEXITCODE -ne 0 -or $run.head_sha -ne '0b916b73a551d5908542ac8ef594250a08a5362d' -or $run.event -ne 'workflow_dispatch' -or $run.head_branch -ne 'codex/release-build') { throw 'Unexpected build provenance' }
+          if ($LASTEXITCODE -ne 0 -or $run.head_sha -ne 'be6ea9cdab39f5196a7bd93472e06c1a36305124' -or $run.event -ne 'workflow_dispatch' -or $run.head_branch -ne 'codex/release-build') { throw 'Unexpected build provenance' }
           if ($env:ORIGINAL_ARTIFACT -ne "osir-ci-0.1.13-prod-windows-x64-$($run.id)-$($run.run_attempt)") { throw 'Artifact is from a different attempt' }
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
         with:
-          ref: 0b916b73a551d5908542ac8ef594250a08a5362d
+          ref: be6ea9cdab39f5196a7bd93472e06c1a36305124
           persist-credentials: false
           sparse-checkout: src-tauri/src/database/upstream_v31_schema.sql
           sparse-checkout-cone-mode: false

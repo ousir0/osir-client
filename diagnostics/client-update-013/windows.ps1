@@ -26,8 +26,8 @@ $manifestPath = Join-Path $Candidate 'build-manifest.json'
 $manifest = Get-Content -LiteralPath $manifestPath -Raw | ConvertFrom-Json
 if ($manifest.version -ne '0.1.13' -or $manifest.channel -ne 'prod' -or
     $manifest.target -ne 'x86_64-pc-windows-msvc' -or
-    $manifest.sourceProvenance.sourceSha256 -ne '110bd40c4581d34c74f4133b5cbb9ea3a3ae65753a2fd82f33221de4b665ec6e' -or
-    $manifest.sourceProvenance.git.head -ne '0b916b73a551d5908542ac8ef594250a08a5362d' -or
+    $manifest.sourceProvenance.sourceSha256 -ne 'b923175471af86ed084c4c8354393c6864a2251113acf67861a25b2480e8b1cd' -or
+    $manifest.sourceProvenance.git.head -ne 'be6ea9cdab39f5196a7bd93472e06c1a36305124' -or
     $manifest.sourceProvenance.verifiedAtEnd -ne $true -or
     $manifest.installerArtifact.sha256 -ne $env:INSTALLER_SHA256 -or
     $manifest.mainExecutableArtifact.sha256 -ne $env:EXECUTABLE_SHA256 -or
