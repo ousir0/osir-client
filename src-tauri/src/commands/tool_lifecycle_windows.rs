@@ -177,15 +177,14 @@ fn gemini_runtime_usable(prefix: &Path) -> bool {
     }
     let mut version = Command::new(&node);
     version.arg("--version").creation_flags(CREATE_NO_WINDOW);
-    let required = semver::Version::parse(NODE_VERSION).expect("pinned Node version");
     let has_compatible_version = lifecycle::execute(&mut version, INSTALL_PROBE_TIMEOUT)
         .ok()
         .filter(|output| output.status.success())
         .and_then(|output| {
             let text = decode_command_output(&output.stdout);
-            semver::Version::parse(text.trim().trim_start_matches('v')).ok()
+            compare_semver(text.trim().trim_start_matches('v'), NODE_VERSION)
         })
-        .is_some_and(|installed| installed >= required);
+        .is_some_and(|ordering| ordering.is_ge());
     if !has_compatible_version {
         return false;
     }

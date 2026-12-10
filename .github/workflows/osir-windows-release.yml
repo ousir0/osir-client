@@ -157,6 +157,8 @@ jobs:
         run: |
           cargo test --release --locked --target x86_64-pc-windows-msvc --manifest-path src-tauri/Cargo.toml --lib tool_backup -- --test-threads=1
           if ($LASTEXITCODE -ne 0) { throw 'Windows backup lifecycle tests failed' }
+          cargo test --release --locked --target x86_64-pc-windows-msvc --manifest-path src-tauri/Cargo.toml --lib tool_lifecycle_windows -- --test-threads=1
+          if ($LASTEXITCODE -ne 0) { throw 'Windows CLI runtime repair tests failed' }
 
       - name: Verify existing Codex package discovery and installer identity fixtures
         run: |
