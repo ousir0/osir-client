@@ -80,8 +80,8 @@ else:
 
 clicker, window_probe = (root / name for name in ("click", "probe"))
 stage("Building the native UI probes")
-run("swiftc", sources / "macos-click.swift", "-o", clicker)
-run("swiftc", sources / "macos-window.swift", "-o", window_probe)
+run("swiftc", sources / "macos-click.swift", "-o", clicker, timeout=150)
+run("swiftc", sources / "macos-window.swift", "-o", window_probe, timeout=150)
 
 host = "osirclaw.com"
 ca = root / "ca.pem"
