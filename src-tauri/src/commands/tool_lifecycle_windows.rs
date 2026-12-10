@@ -121,6 +121,8 @@ try {
 exit $LASTEXITCODE
 "#,
         ))
+        // PowerShell 7's module paths can hide Windows PowerShell's Get-FileHash.
+        .env_remove("PSModulePath")
         .env("OSIR_CLAUDE_INSTALL_STAGE", stage.path())
         .env("PATH", effective_path_string())
         .creation_flags(CREATE_NO_WINDOW);
