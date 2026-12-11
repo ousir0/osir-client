@@ -1,4 +1,4 @@
-name: OSIR 0.1.13 pre-release update acceptance
+name: OSIR 0.1.14 pre-release update acceptance
 on:
   workflow_dispatch:
     inputs:
@@ -76,13 +76,13 @@ jobs:
           ORIGINAL_RUN: ${{ inputs.windows_run }}
           ORIGINAL_ARTIFACT: ${{ inputs.windows_artifact }}
         run: |
-          if ($env:ORIGINAL_RUN -notmatch '^[0-9]+$' -or $env:ORIGINAL_ARTIFACT -notmatch '^osir-ci-0\.1\.13-prod-windows-x64-[0-9]+-[0-9]+$') { throw 'Invalid artifact identity' }
+          if ($env:ORIGINAL_RUN -notmatch '^[0-9]+$' -or $env:ORIGINAL_ARTIFACT -notmatch '^osir-ci-0\.1\.14-prod-windows-x64-[0-9]+-[0-9]+$') { throw 'Invalid artifact identity' }
           $run = gh api "repos/$env:GITHUB_REPOSITORY/actions/runs/$env:ORIGINAL_RUN" | ConvertFrom-Json
-          if ($LASTEXITCODE -ne 0 -or $run.head_sha -ne '9d97626db02995750d34faa1918da70537113808' -or $run.event -ne 'workflow_dispatch' -or $run.head_branch -ne 'codex/release-build') { throw 'Unexpected build provenance' }
-          if ($env:ORIGINAL_ARTIFACT -ne "osir-ci-0.1.13-prod-windows-x64-$($run.id)-$($run.run_attempt)") { throw 'Artifact is from a different attempt' }
+          if ($LASTEXITCODE -ne 0 -or $run.head_sha -ne 'f13837007f117cb51cbed5d16cfbe60f534f50ca' -or $run.event -ne 'workflow_dispatch' -or $run.head_branch -ne 'codex/release-build') { throw 'Unexpected build provenance' }
+          if ($env:ORIGINAL_ARTIFACT -ne "osir-ci-0.1.14-prod-windows-x64-$($run.id)-$($run.run_attempt)") { throw 'Artifact is from a different attempt' }
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
         with:
-          ref: 9d97626db02995750d34faa1918da70537113808
+          ref: f13837007f117cb51cbed5d16cfbe60f534f50ca
           persist-credentials: false
           sparse-checkout: src-tauri/src/database/upstream_v31_schema.sql
           sparse-checkout-cone-mode: false
@@ -111,7 +111,7 @@ jobs:
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         if: always()
         with:
-          name: osir-${{ inputs.baseline_preflight_only && 'baseline-preflight' || 'update' }}-013-${{ matrix.scenario }}-${{ github.run_id }}-${{ github.run_attempt }}
+          name: osir-${{ inputs.baseline_preflight_only && 'baseline-preflight' || 'update' }}-014-${{ matrix.scenario }}-${{ github.run_id }}-${{ github.run_attempt }}
           path: ${{ runner.temp }}/osir-update-evidence
           if-no-files-found: warn
           retention-days: 14
@@ -134,7 +134,7 @@ jobs:
           path: harness
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
         with:
-          ref: 9d97626db02995750d34faa1918da70537113808
+          ref: f13837007f117cb51cbed5d16cfbe60f534f50ca
           persist-credentials: false
           sparse-checkout: src-tauri/src/database/upstream_v31_schema.sql
           sparse-checkout-cone-mode: false
@@ -146,9 +146,9 @@ jobs:
           DRAFT_TAG: ${{ inputs.macos_draft_tag }}
           ARCH: ${{ matrix.arch }}
         run: |
-          [[ "$DRAFT_TAG" =~ ^ci-osir-updater-013-9d97626-[0-9]+$ ]]
-          [[ "$(gh release view "$DRAFT_TAG" -R "$GITHUB_REPOSITORY" --json isDraft,targetCommitish --jq '[.isDraft,.targetCommitish]|@tsv')" == $'true\t9d97626db02995750d34faa1918da70537113808' ]]
-          name="OSIR-Client-prod-0.1.13-$ARCH-apple-darwin.app.tar.gz"
+          [[ "$DRAFT_TAG" =~ ^ci-osir-updater-014-f138370-[0-9]+$ ]]
+          [[ "$(gh release view "$DRAFT_TAG" -R "$GITHUB_REPOSITORY" --json isDraft,targetCommitish --jq '[.isDraft,.targetCommitish]|@tsv')" == $'true\tf13837007f117cb51cbed5d16cfbe60f534f50ca' ]]
+          name="OSIR-Client-prod-0.1.14-$ARCH-apple-darwin.app.tar.gz"
           mkdir candidate
           gh release download "$DRAFT_TAG" -R "$GITHUB_REPOSITORY" -D candidate \
             -p "$name" -p "$name.sig" -p "manifest-$ARCH.json"
@@ -165,7 +165,7 @@ jobs:
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         if: always()
         with:
-          name: osir-${{ inputs.baseline_preflight_only && 'baseline-preflight' || 'update' }}-013-mac-${{ matrix.arch }}-${{ matrix.scenario }}-${{ github.run_id }}-${{ github.run_attempt }}
+          name: osir-${{ inputs.baseline_preflight_only && 'baseline-preflight' || 'update' }}-014-mac-${{ matrix.arch }}-${{ matrix.scenario }}-${{ github.run_id }}-${{ github.run_attempt }}
           path: ${{ runner.temp }}/osir-update-evidence
           if-no-files-found: warn
           retention-days: 14

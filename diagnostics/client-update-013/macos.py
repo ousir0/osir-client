@@ -35,6 +35,14 @@ baseline_hash = {
     "aarch64": "f1691b6aa662f27e87dfd5f0cf1d7628c7799de8e12820127e5db258b081c533",
     "x86_64": "062c49bd43c06474516f72937e753a8cf00f7cc38e51d157276b85f0576e85ac",
 }[arch]
+base_release = "prod-0.1.12.build.1" if scenario == "schema31" else "prod-0.1.13"
+base_version = "0.1.12+1" if scenario == "schema31" else "0.1.13"
+if scenario == "ordinary":
+    baseline_hash = {
+        "aarch64": "2e005e7fac852bfbb9051da20768668b5e4e1fba70e3432b61f23fd9eaa3fe37",
+        "x86_64": "f529ffe92fc215a55770d3e47eb82d1cd04b07d3707ae012fea8603750d90ad2",
+    }[arch]
+
 root = Path(os.environ["RUNNER_TEMP"]).resolve() / "osir-real-update"
 out = Path(os.environ["RUNNER_TEMP"]).resolve() / "osir-update-evidence"
 sources = Path(__file__).resolve().parent
@@ -47,7 +55,6 @@ out.mkdir(mode=0o700)
 preflight = candidate_dir == "-"
 target = f"{arch}-apple-darwin"
 archive = root / "baseline.tar.gz"
-base_release = "prod-0.1.12.build.1"
 objects = "https://osirvedio.cn-nb1.rains3.com/osir-client/releases"
 stage(f"Downloading the production {arch} baseline")
 run("curl", "--fail", "--silent", "--show-error", "--max-time", "420", "--speed-limit", "1024", "--speed-time", "90",
@@ -66,13 +73,13 @@ if preflight:
 else:
     files = Path(candidate_dir).resolve()
     manifest = json.loads((files / f"manifest-{arch}.json").read_text())
-    assert (manifest["version"], manifest["channel"], manifest["target"]) == ("0.1.13", "prod", target)
+    assert (manifest["version"], manifest["channel"], manifest["target"]) == ("0.1.14", "prod", target)
     provenance = manifest["sourceProvenance"]
-    assert provenance["git"]["head"] == "9d97626db02995750d34faa1918da70537113808"
-    assert provenance["sourceSha256"] == "91ab3428ce503a0f4677a0ce8c3a40ef520cd69e5991a42aa25521bffb2a85a7"
+    assert provenance["git"]["head"] == "f13837007f117cb51cbed5d16cfbe60f534f50ca"
+    assert provenance["sourceSha256"] == "f6f1e3282e78b2343bf4ace8878bcde0695249d2b21de523259d651bcd2e9695"
     assert provenance["verifiedAtEnd"] is True
     expected_archive = manifest["updaterArtifact"]
-    assert expected_archive["name"] == f"OSIR-Client-prod-0.1.13-{target}.app.tar.gz"
+    assert expected_archive["name"] == f"OSIR-Client-prod-0.1.14-{target}.app.tar.gz"
     candidate = files / expected_archive["name"]
     assert hash_of(candidate) == expected_archive["sha256"]
     signature = candidate.with_name(candidate.name + ".sig").read_text().strip()
@@ -167,7 +174,7 @@ try:
              f"https://{host}/api/v1/osir-client/updater/prod.json"],
             capture_output=True,
         )
-        if response.returncode == 0 and json.loads(response.stdout)["version"] == "0.1.13":
+        if response.returncode == 0 and json.loads(response.stdout)["version"] == "0.1.14":
             break
         time.sleep(1)
     else:
@@ -180,7 +187,7 @@ try:
                  capture_output=True, text=True, timeout=105)
     except subprocess.CalledProcessError as error:
         raise RuntimeError(error.stderr.strip()) from error
-    report = {"passed": True, "scenario": scenario, "platform": platform, "fromVersion": "0.1.12+1",
+    report = {"passed": True, "scenario": scenario, "platform": platform, "fromVersion": base_version,
               "button": ui.stdout.strip(), "oldPid": old.pid, "realUiClick": not preflight}
     if not preflight:
         stage("Waiting for the signed application to install and reopen")
@@ -200,11 +207,11 @@ try:
             raise AssertionError("The expected signed application did not replace and reopen at the test path")
         assert "candidate fully sent" in (out / "feed.log").read_text()
         with (app / "Contents/Info.plist").open("rb") as plist:
-            assert plistlib.load(plist)["CFBundleShortVersionString"] == "0.1.13"
+            assert plistlib.load(plist)["CFBundleShortVersionString"] == "0.1.14"
         run("codesign", "--verify", "--deep", "--strict", app)
         database_check("verify")
         (out / "updated-window.json").write_text(json.dumps(result, indent=2))
-        report.update(toVersion="0.1.13", newPid=new_pid, installedExecutableSha256=expected_exe,
+        report.update(toVersion="0.1.14", newPid=new_pid, installedExecutableSha256=expected_exe,
                       updaterSha256=hash_of(candidate), automaticRestart=True,
                       sourceDatabaseBackupVerified=scenario == "schema31")
     run("screencapture", "-x", out / "window.png")
