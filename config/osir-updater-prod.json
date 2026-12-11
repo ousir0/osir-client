@@ -4,5 +4,5 @@
   "pubkey": "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IDhGMzkyQUZBNzAwQ0VEQzcKUldUSDdReHcraW81anhGajdiVzVzMnBaRXFsdUx6bHJhNjFDWVprckFYR0JRRkVBUm5EWGlUSW0K",
   "endpoint": "https://osirclaw.com/api/v1/osir-client/updater/prod.json",
   "downloadBaseUrl": "https://osirclaw.com/client-release/",
-  "notes": "修复部分用户更新或安装后，因本地数据库版本不兼容而无法启动的问题。\nAntigravity CLI 可添加供应商、选择默认模型，并使用当前连接打开。\n修复部分 Windows 电脑上 Claude Code 和 Gemini CLI 因 Node.js 环境不兼容而无法安装或修复的问题。"
+  "notes": "修复 Claude Code 中默认模型显示错误，以及选择 Fable 后切换到 Opus 的问题。"
 }

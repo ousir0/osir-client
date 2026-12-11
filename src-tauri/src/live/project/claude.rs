@@ -339,7 +339,7 @@ fn proxy_model_fields(env: &Map<String, Value>) -> Vec<(&'static str, String)> {
         .or(small_fast_model);
     let fable = env_string(env, "ANTHROPIC_DEFAULT_FABLE_MODEL");
 
-    let mut fields = Vec::with_capacity(9);
+    let mut fields = Vec::with_capacity(10);
     let roles = [
         (
             "ANTHROPIC_DEFAULT_HAIKU_MODEL",
@@ -374,10 +374,15 @@ fn proxy_model_fields(env: &Map<String, Value>) -> Vec<(&'static str, String)> {
         let Some(upstream) = upstream else {
             continue;
         };
-        let alias = client_alias_for_upstream(alias, upstream);
-        let mut client_model = alias.to_string();
+        let catalog_id = point_release_client_id(alias, upstream);
+        let mut client_model = catalog_id.unwrap_or(alias).to_string();
         if supports_one_m && has_one_m_marker(upstream) {
             client_model.push_str(ONE_M_MARKER_FOR_CLIENT);
+        }
+        // Use the catalog id as Default only when its role routes back to the
+        // configured default. ANTHROPIC_MODEL would pin the picker selection.
+        if catalog_id.is_some() && default_model == Some(upstream) {
+            fields.push(("ANTHROPIC_DEFAULT_MODEL", client_model.clone()));
         }
         fields.push((model_key, client_model));
         let display_name = env_string(env, name_key)
@@ -400,18 +405,26 @@ fn proxy_model_fields(env: &Map<String, Value>) -> Vec<(&'static str, String)> {
     fields
 }
 
-/// 上游是比代际别名更新的小版本（5.5）时，Claude Code 目录里对应的客户端 id。
+/// 上游是比代际别名更新的小版本时，Claude Code 目录里对应的客户端 id。
 ///
 /// Claude Code 按客户端 id 查自己的模型表决定显示名和输出上限：`claude-opus-5` 是
 /// 「Opus 5」、64K 输出，`claude-opus-5-5` 才是「Opus 5.5」、128K。上游配的是 5.5 却
 /// 写代际别名，菜单显示错、长输出被截断。上游 id 的分隔符各家不同（`claude-opus-5.5`、
 /// `claude-opus-5-5`、`anthropic/claude-opus-5.5`、带日期的），按版本号匹配。
 ///
-/// 这张表也供反向映射用：接管写出的目录 id 要能被 [`ModelMapping::map_model`] 认成
+/// 这张表也供反向映射用：接管写出的目录 id 要能被 `ModelMapping::map_model` 认成
 /// 同一个子代理模型。
-const POINT_RELEASE_CLIENT_IDS: &[(&str, &str, &str)] = &[
-    (PROXY_OPUS_ALIAS, "opus-5", "claude-opus-5-5"),
-    (PROXY_SONNET_ALIAS, "sonnet-5", "claude-sonnet-5-5"),
+const POINT_RELEASE_CLIENT_IDS: &[(&str, &str, &str, &str)] = &[
+    (PROXY_OPUS_ALIAS, "claude-opus-5", "5", "claude-opus-5-5"),
+    (
+        PROXY_SONNET_ALIAS,
+        "claude-sonnet-5",
+        "5",
+        "claude-sonnet-5-5",
+    ),
+    (PROXY_HAIKU_ALIAS, "claude-haiku-5", "5", PROXY_HAIKU_ALIAS),
+    (PROXY_FABLE_ALIAS, "claude-fable-5", "1", "claude-fable-5-1"),
+    (PROXY_FABLE_ALIAS, "claude-fable-5", "2", "claude-fable-5-2"),
 ];
 
 pub(crate) fn point_release_client_id(family_alias: &str, upstream: &str) -> Option<&'static str> {
@@ -420,25 +433,19 @@ pub(crate) fn point_release_client_id(family_alias: &str, upstream: &str) -> Opt
         .to_ascii_lowercase();
     POINT_RELEASE_CLIENT_IDS
         .iter()
-        .filter(|(alias, _, _)| *alias == family_alias)
-        .find(|(_, stem, _)| {
-            [".5", "-5"].iter().any(|minor| {
-                id.find(&format!("{stem}{minor}")).is_some_and(|at| {
-                    let rest = &id[at + stem.len() + minor.len()..];
-                    !rest.starts_with(|c: char| c.is_ascii_digit() || c == '.')
-                })
-            })
+        .filter(|(alias, _, _, _)| *alias == family_alias)
+        .find(|(_, stem, minor, _)| {
+            id.split_once(*stem)
+                .and_then(|(_, rest)| rest.strip_prefix(['.', '-']))
+                .and_then(|rest| rest.strip_prefix(*minor))
+                .is_some_and(|rest| !rest.starts_with(|c: char| c.is_ascii_digit() || c == '.'))
         })
-        .map(|(_, _, client)| *client)
+        .map(|(_, _, _, client)| *client)
 }
 
-fn client_alias_for_upstream<'a>(default_alias: &'a str, upstream: &str) -> &'a str {
-    point_release_client_id(default_alias, upstream).unwrap_or(default_alias)
-}
-
-/// 子代理模型原样写给客户端；上游是 5.5 时同样换成目录 id，否则 Claude Code 不认识它。
+/// 子代理模型原样写给客户端；已知小版本换成 Claude Code 目录 id。
 pub(crate) fn client_model_for_subagent(upstream: &str) -> String {
-    let Some(alias) = [PROXY_OPUS_ALIAS, PROXY_SONNET_ALIAS]
+    let Some(alias) = [PROXY_OPUS_ALIAS, PROXY_SONNET_ALIAS, PROXY_FABLE_ALIAS]
         .into_iter()
         .find_map(|family| point_release_client_id(family, upstream))
     else {
@@ -920,8 +927,8 @@ mod tests {
             "claude-opus-5-5-20261001",
         ] {
             assert_eq!(
-                client_alias_for_upstream(PROXY_OPUS_ALIAS, upstream),
-                "claude-opus-5-5",
+                point_release_client_id(PROXY_OPUS_ALIAS, upstream),
+                Some("claude-opus-5-5"),
                 "{upstream}"
             );
         }
@@ -933,21 +940,75 @@ mod tests {
             "glm-5.2",
         ] {
             assert_eq!(
-                client_alias_for_upstream(PROXY_OPUS_ALIAS, upstream),
-                PROXY_OPUS_ALIAS,
+                point_release_client_id(PROXY_OPUS_ALIAS, upstream),
+                None,
                 "{upstream}"
             );
         }
         // 档位不串：opus 上游不会把 sonnet 档改名。
         assert_eq!(
-            client_alias_for_upstream(PROXY_SONNET_ALIAS, "claude-opus-5.5"),
-            PROXY_SONNET_ALIAS
+            point_release_client_id(PROXY_SONNET_ALIAS, "claude-opus-5.5"),
+            None
         );
         assert_eq!(client_model_for_subagent("glm-4.7-air"), "glm-4.7-air");
         assert_eq!(
             client_model_for_subagent("claude-sonnet-5.5"),
             "claude-sonnet-5-5"
         );
+    }
+
+    #[test]
+    fn opus_default_and_fable_picker_use_distinct_catalog_ids_and_routes() {
+        use crate::proxy::model_mapper::apply_model_mapping;
+
+        for (fable_upstream, fable_catalog_id) in [
+            ("claude-fable-5-1", "claude-fable-5-1"),
+            ("anthropic/claude-fable-5.2", "claude-fable-5-2"),
+        ] {
+            let row = json!({ "env": {
+                "ANTHROPIC_MODEL": "claude-opus-5.5",
+                "ANTHROPIC_DEFAULT_OPUS_MODEL": "claude-opus-5.5",
+                "ANTHROPIC_DEFAULT_FABLE_MODEL": fable_upstream,
+            }});
+            let provider =
+                crate::provider::Provider::with_id("p".into(), "P".into(), row.clone(), None);
+            let route = ClaudeProjection::of(&row);
+            let projection =
+                proxy_projection(&route, "http://127.0.0.1:15721", ProxyAuth::FollowRow, None);
+            let live = project_onto(
+                Path::new("settings.json"),
+                &json!({"model": "opus", "env": {
+                    "ANTHROPIC_DEFAULT_FABLE_MODEL": "claude-fable-5"
+                }}),
+                None,
+                &projection,
+            )
+            .expect("projected settings");
+
+            assert!(live.get("model").is_none());
+            assert!(live["env"].get("ANTHROPIC_MODEL").is_none());
+            for (field, client_id, upstream) in [
+                (
+                    "ANTHROPIC_DEFAULT_MODEL",
+                    "claude-opus-5-5",
+                    "claude-opus-5.5",
+                ),
+                (
+                    "ANTHROPIC_DEFAULT_OPUS_MODEL",
+                    "claude-opus-5-5",
+                    "claude-opus-5.5",
+                ),
+                (
+                    "ANTHROPIC_DEFAULT_FABLE_MODEL",
+                    fable_catalog_id,
+                    fable_upstream,
+                ),
+            ] {
+                assert_eq!(live["env"][field], client_id);
+                let (mapped, _, _) = apply_model_mapping(json!({"model": client_id}), &provider);
+                assert_eq!(mapped["model"], upstream);
+            }
+        }
     }
 
     /// 接管写出的子代理 id 必须还能被代理映射回上游模型，包括 opus/sonnet 档没配行里
