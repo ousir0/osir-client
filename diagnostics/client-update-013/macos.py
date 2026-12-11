@@ -141,15 +141,19 @@ try:
     if scenario == "ordinary":
         stage("Opening the production baseline to initialize the database")
         baseline = subprocess.Popen([binary], stdout=app_log, stderr=app_log)
+        schema_version = None
         for _ in range(90):
             assert baseline.poll() is None
             if database.exists():
                 with sqlite3.connect(database.as_uri() + "?mode=ro", uri=True) as conn:
-                    if conn.execute("pragma user_version").fetchone() == (26,) and window(baseline.pid):
-                        break
+                    schema_version = conn.execute("pragma user_version").fetchone()
+                if schema_version == (31,) and window(baseline.pid):
+                    break
             time.sleep(1)
         else:
-            raise AssertionError("The ordinary baseline did not initialize schema 26 and open a window")
+            raise AssertionError(
+                f"The 0.1.13 baseline did not initialize schema 31 and open a window (schema: {schema_version})"
+            )
         terminate(baseline)
     database_check("prepare")
     stage("Trusting the isolated test feed's certificate")

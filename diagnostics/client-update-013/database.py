@@ -1,4 +1,4 @@
-"""Write and verify synthetic OSIR data in the disposable Windows profile."""
+"""Write and verify synthetic OSIR data in a disposable runner profile."""
 import sqlite3
 import sys
 from pathlib import Path
@@ -19,8 +19,10 @@ if mode == "prepare":
     with sqlite3.connect(database) as db:
         if scenario == "schema31":
             db.executescript(Path(raw_schema).read_text(encoding="utf-8"))
-        expected = 31 if scenario == "schema31" else 26
-        assert db.execute("pragma user_version").fetchone() == (expected,)
+        # Production 0.1.13 initializes schema 31. The recovery fixture
+        # also reports 31 but lacks the OSIR migration markers.
+        schema_version = db.execute("pragma user_version").fetchone()
+        assert schema_version == (31,), f"Unexpected pre-update schema: {schema_version}"
         db.execute(
             "insert into providers (id,app_type,name,settings_config) values (?,'codex',?,?)",
             (fixture, *queries[0][1]),
