@@ -84,7 +84,7 @@ function Restore-ToolEnvironment {
 
 function Confirm-ToolLifecycle {
     try {
-        Check-Window tools '0.1.14'
+        Check-Window tools '0.1.15'
     } catch {
         Write-Host "Gemini global entry present: $(Test-Path $env:OSIR_TEST_GEMINI_GLOBAL)"
         Write-Host "Gemini private entry present: $(Test-Path $env:OSIR_TEST_GEMINI_MANAGED)"
@@ -149,6 +149,6 @@ function Confirm-ToolLifecycle {
         '@exit /b 18' | Set-Content -Encoding ascii (Join-Path $shadow.FullName 'claude.cmd')
         $env:Path = "$($shadow.FullName);$env:Path"
         $script:next = Start-Process $exe -PassThru
-        Check-Window shadow '0.1.14'
+        Check-Window shadow '0.1.15'
     }
 }

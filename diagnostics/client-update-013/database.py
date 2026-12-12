@@ -19,7 +19,7 @@ if mode == "prepare":
     with sqlite3.connect(database) as db:
         if scenario == "schema31":
             db.executescript(Path(raw_schema).read_text(encoding="utf-8"))
-        # Production 0.1.13 initializes schema 31. The recovery fixture
+        # Production 0.1.14 initializes schema 31. The recovery fixture
         # also reports 31 but lacks the OSIR migration markers.
         schema_version = db.execute("pragma user_version").fetchone()
         assert schema_version == (31,), f"Unexpected pre-update schema: {schema_version}"
