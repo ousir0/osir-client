@@ -625,12 +625,16 @@ pub async fn osir_provider_models(
     })
     .await
     .map_err(|_| "连接读取未完成".to_string())??;
-    crate::services::osir::gateway::models_for_binding(
+    let mut models = crate::services::osir::gateway::models_for_binding(
         &secret,
         &binding,
         &state.auth.request_budget(),
     )
-    .await
+    .await?;
+    if tool != "codex" {
+        models.sort_by(|a, b| a.id.cmp(&b.id));
+    }
+    Ok(models)
 }
 
 /// Fetches only the fixed gateway model catalog. Key bytes never enter IPC/cache.
@@ -657,7 +661,7 @@ pub async fn osir_account_key_models(
     let group_id = key.data.group_id;
     let secret = key.data.into_active_secret().map_err(|e| e.to_string())?;
     let account_origin = state.auth.account_origin();
-    let models = crate::services::osir::gateway::models_for_account_key(
+    let mut models = crate::services::osir::gateway::models_for_account_key(
         &secret,
         &account_origin,
         &account_id,
@@ -667,6 +671,7 @@ pub async fn osir_account_key_models(
         &state.auth.request_budget(),
     )
     .await?;
+    models.sort_by(|a, b| a.id.cmp(&b.id));
     check_connected(&state.auth, generation)?;
     Ok(KeyModelsReply { generation, models })
 }

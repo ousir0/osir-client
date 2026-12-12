@@ -35,8 +35,13 @@ struct ModelsResponse {
 }
 
 impl ModelsResponse {
-    fn into_models(self) -> Vec<FetchedModel> {
-        if let Some(data) = self.data {
+    fn into_models(self, provider_order: bool) -> Vec<FetchedModel> {
+        if let Some(mut data) = self.data {
+            // Some providers omit created or send the same placeholder for
+            // every model. Their response order is the best available order.
+            if provider_order && data.iter().all(|m| m.created.as_i64().is_some_and(|n| n > 0)) {
+                data.sort_by_key(|m| std::cmp::Reverse(m.created.as_i64()));
+            }
             data.into_iter()
                 .map(|m| FetchedModel {
                     id: m.id,
@@ -56,6 +61,8 @@ impl ModelsResponse {
 struct ModelEntry {
     id: String,
     owned_by: Option<String>,
+    #[serde(default)]
+    created: serde_json::Value,
 }
 
 /// `models[]` 条目对应的模型 id：`slug` 优先，回退 OpenAI 风格的 `id`；
@@ -115,6 +122,7 @@ pub async fn fetch_models(
     user_agent: Option<HeaderValue>,
     api_format: Option<&str>,
     request_headers: Option<&BTreeMap<String, String>>,
+    provider_order: bool,
 ) -> Result<Vec<FetchedModel>, String> {
     let gemini = api_format == Some("google-generative-ai");
     let candidates = if gemini && models_url_override.is_none() && !is_full_url {
@@ -167,7 +175,7 @@ pub async fn fetch_models(
                     .then(|| resp.next_page_token.take())
                     .flatten()
                     .and_then(|value| value.as_str().filter(|s| !s.is_empty()).map(str::to_owned));
-                models.extend(resp.into_models());
+                models.extend(resp.into_models(provider_order));
                 let Some(token) = next else { break };
                 if token.len() > 4096
                     || seen.len() >= MAX_GEMINI_MODEL_PAGES - 1
@@ -191,7 +199,9 @@ pub async fn fetch_models(
                     .map_err(|_| "Gemini 模型目录读取超时，请重试。")?
                     .map_err(|_| "Gemini 模型目录未能完整读取，请稍后重试。")?;
             }
-            models.sort_by(|a, b| a.id.cmp(&b.id));
+            if !provider_order || gemini {
+                models.sort_by(|a, b| a.id.cmp(&b.id));
+            }
             if gemini {
                 models.dedup_by(|a, b| a.id == b.id);
             }
@@ -443,6 +453,7 @@ mod tests {
             None,
             Some("google-generative-ai"),
             None,
+            false,
         )
         .await
         .unwrap();

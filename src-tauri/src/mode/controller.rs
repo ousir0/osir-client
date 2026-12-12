@@ -627,7 +627,10 @@ async fn write_proxy_with_native(
                 .await
                 .map_err(err)?;
             let planned = codex_direct::plan(&state.db, &owner, &spec, &prepared).map_err(err)?;
-            let unchanged = !force && live_now.has_contract(&planned.contract.key);
+            let snapshot_ready = planned.contract.codex_catalog_digest.as_ref().is_none_or(|digest| {
+                super::codex_catalog::read_verified(&DeviceStore::for_device(), digest).is_ok()
+            });
+            let unchanged = !force && snapshot_ready && live_now.has_contract(&planned.contract.key);
             target.contract = Some(planned.contract.clone());
             let pending = planned.pending(pending(target));
             if unchanged {
@@ -9148,6 +9151,77 @@ model_provider = "c"
         assert!(!state
             .proxy_service
             .live_has_proxy_placeholder(&AppType::Codex));
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn codex_stack_catalog_recovers_a_polluted_upgrade_with_native_restore() {
+        let _home = Home::new();
+        let app = AppType::Codex;
+        let catalog_path = crate::codex_config::get_codex_model_catalog_path();
+        let store = DeviceStore::for_device();
+        let original_config = "model = \"native-fixture\"\nmodel_catalog_json = \"native.json\"\n";
+        let original_catalog = br#"{"models":[{"slug":"unrelated-native-backup"}]}"#;
+        let mut login = chatgpt_login("fixture-workspace");
+        login["tokens"]["id_token"] = json!(crate::codex_config::test_codex_id_token("fixture-user"));
+        seed_codex(original_config, Some(&login));
+        fs::write(&catalog_path, original_catalog).unwrap();
+        let mut rows = codex_stack_rows();
+        rows[0].settings_config["modelCatalog"] =
+            json!({"models":[{"model":"gpt-newer"},{"model":"gpt-a"}]});
+        rows[1].sort_index = Some(1);
+        rows[1].settings_config["modelCatalog"]["models"]
+            .as_array_mut().unwrap().insert(0, json!({"model":"deepseek-newer"}));
+        let state = state_with(app.clone(), &rows, "missing-native-row").await;
+        state::update(&store, |state| {
+            state.apps.entry("codex".into()).or_default().stack.managed_identity_required = true;
+        }).unwrap();
+        assert!(native_restore::local_configuration(&app).is_some());
+        set_connection_mode(&state, &app, "api_key", Some("a"), true).await.unwrap();
+        set_codex_member(&state, "deepseek", true).await;
+        assert!(native_restore::has_record(&app).unwrap());
+        let published = codex_catalog();
+        let rows = published["models"].as_array().unwrap();
+        assert_eq!(
+            rows.iter().map(|row| row["slug"].as_str().unwrap()).collect::<Vec<_>>(),
+            ["ccs-deepseek/deepseek-newer", "ccs-deepseek/deepseek-v4-pro", "ccs-a/gpt-newer", "ccs-a/gpt-a"],
+        );
+        for (index, row) in rows.iter().enumerate() {
+            assert_eq!(row["priority"], index + 1);
+        }
+        assert_eq!(codex_doc()["model"].as_str(), Some("ccs-a/gpt-a"));
+
+        // The previous release stored a native restore record but no snapshot.
+        fs::remove_file(store.file(crate::mode::codex_catalog::SNAPSHOT_FILENAME)).unwrap();
+        state::update(&store, |state| {
+            state.apps.get_mut("codex").unwrap().contract.as_mut().unwrap().codex_catalog_digest = None;
+        }).unwrap();
+        let pollution = br#"{"models":[{"slug":"unrelated-external-model"}]}"#;
+        fs::write(&catalog_path, pollution).unwrap();
+        assert!(crate::mode::codex_catalog::active_catalog(&store).is_err());
+
+        startup_app(&state, &app).await.unwrap();
+        assert!(current::mode_state(&app).attached);
+        assert_eq!(codex_catalog(), published);
+        assert!(native_restore::has_record(&app).unwrap());
+
+        fs::write(&catalog_path, pollution).unwrap();
+        assert_eq!(crate::mode::codex_catalog::active_catalog(&store).unwrap(), Some(published.clone()));
+        let custom_config = codex_text().replace("cc-switch-model-catalog.json", "native.json");
+        fs::write(codex_config_path(), &custom_config).unwrap();
+        assert!(!crate::mode::codex_catalog::repair(&store).unwrap());
+        assert_eq!(fs::read(&catalog_path).unwrap(), pollution);
+        assert!(crate::mode::codex_catalog::active_catalog(&store).is_err());
+        assert!(set_connection_mode(&state, &app, "native", None, false).await.is_err());
+        assert_eq!(codex_text(), custom_config);
+        fs::write(codex_config_path(), custom_config.replace("native.json", "cc-switch-model-catalog.json")).unwrap();
+
+        assert!(crate::mode::codex_catalog::repair(&store).unwrap());
+        assert_eq!(codex_catalog(), published);
+        set_connection_mode(&state, &app, "native", None, false).await.unwrap();
+        assert_eq!(codex_text(), original_config);
+        assert_eq!(fs::read(&catalog_path).unwrap(), original_catalog);
+        assert!(!crate::mode::codex_catalog::repair(&store).unwrap());
     }
 
     #[tokio::test]

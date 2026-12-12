@@ -278,7 +278,7 @@ fn read_history(store: &DeviceStore, filename: &str) -> Vec<Generation> {
 /// 现在的目录和最后一代不同就记成新的一代，返回记完之后的历史。尽力而为：写不进去只打日志，
 /// 下次再记（判断会偏向「旧」）。
 fn record(store: &DeviceStore, fingerprint: &str, now_ms: u64) -> Vec<Generation> {
-    record_history(store, HISTORY_FILENAME, fingerprint, now_ms)
+    record_history(store, HISTORY_FILENAME, fingerprint, now_ms, false)
 }
 
 fn record_history(
@@ -286,11 +286,16 @@ fn record_history(
     filename: &str,
     fingerprint: &str,
     now_ms: u64,
+    replace_history: bool,
 ) -> Vec<Generation> {
     let _guard = history_lock()
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
-    let mut history = read_history(store, filename);
+    let mut history = if replace_history {
+        Vec::new()
+    } else {
+        read_history(store, filename)
+    };
     if history
         .last()
         .is_some_and(|last| last.fingerprint == fingerprint)
@@ -326,8 +331,20 @@ pub(crate) fn observe(store: &DeviceStore) {
     let now = (env().now_ms)();
     record(store, &current_fingerprint(), now);
     if let Some(login) = current_login_fingerprint() {
-        record_history(store, LOGIN_HISTORY_FILENAME, &login, now);
+        record_history(store, LOGIN_HISTORY_FILENAME, &login, now, false);
     }
+}
+
+/// A Codex process may have opened the overwritten file at any time before
+/// repair. Its startup generation can no longer be inferred from prior samples.
+pub(crate) fn observe_repair(store: &DeviceStore) {
+    record_history(
+        store,
+        HISTORY_FILENAME,
+        &current_fingerprint(),
+        (env().now_ms)(),
+        true,
+    );
 }
 
 /// 只跟踪 file 存储里的稳定身份，不持久化 token，不把 token 轮换误判成切号。
@@ -361,7 +378,7 @@ pub(crate) fn stale_clients(store: &DeviceStore, check_catalog: bool) -> Option<
     };
     let login = current_login_fingerprint();
     if let Some(login) = &login {
-        let history = record_history(store, LOGIN_HISTORY_FILENAME, login, (env.now_ms)());
+        let history = record_history(store, LOGIN_HISTORY_FILENAME, login, (env.now_ms)(), false);
         // 首次观察不是切号；不能因进程早于安装 CC Switch 就声称它缓存了别的账号。
         if history.len() > 1 {
             if let Some(auth_stale) = judge(&history, login, &servers) {

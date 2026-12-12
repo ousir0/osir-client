@@ -100,6 +100,14 @@ pub async fn handle_models(
     if is_claude_model_discovery(&uri, &headers) {
         return Ok(Json(claude_model_discovery(&state)));
     }
+    if crate::distribution::is_osir() {
+        let store = crate::live::engine::DeviceStore::for_device();
+        match crate::mode::codex_catalog::active_catalog(&store) {
+            Ok(Some(catalog)) => return Ok(Json(catalog)),
+            Err(_) => return Ok(Json(json!({"models": []}))),
+            Ok(None) => {}
+        }
+    }
     let config_dir = crate::codex_config::get_codex_config_dir();
     let active_catalog_path = match crate::codex_config::read_codex_config_text() {
         Ok(config_text) => {

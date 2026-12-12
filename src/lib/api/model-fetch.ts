@@ -10,6 +10,7 @@ export interface FetchedModel {
 
 export interface ModelFetchOptions {
   apiFormat?: string;
+  providerOrder?: boolean;
   requestHeaders?: Record<string, string>;
 }
 
@@ -57,6 +58,7 @@ export async function fetchModelsForConfig(
     modelsUrl,
     customUserAgent,
     apiFormat: options?.apiFormat,
+    ...(options?.providerOrder && { providerOrder: true }),
     requestHeaders: options?.requestHeaders,
   });
 }

@@ -66,6 +66,9 @@ pub struct Contract {
     /// 被编辑过，不能到时再按行重新计算。
     #[serde(default, skip_serializing_if = "Map::is_empty")]
     pub exclusive: Map<String, Value>,
+    /// Digest of the authoritative catalog for an OSIR Codex Stack.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub codex_catalog_digest: Option<String>,
 }
 
 /// 一个应用的模式状态。

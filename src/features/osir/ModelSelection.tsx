@@ -47,8 +47,8 @@ function ModelSelectionDraft({
   });
   const initialDefault = readConnection(provider, "codex").model;
   const [available, setAvailable] = useState(initial);
-  const availableBeforeEdits = useRef(initial);
   const removed = useRef(new Set<string>());
+  const deselected = useRef(new Set<string>());
   const saved = useRef({ selected: initial, defaultModel: initialDefault });
   const [selected, setSelected] = useState(initial);
   const [defaultModel, setDefaultModel] = useState(initialDefault);
@@ -77,6 +77,11 @@ function ModelSelectionDraft({
     (model) => verified !== null && !verified.includes(model),
   );
   const validDefault = !!defaultModel && selected.includes(defaultModel);
+  const autoReviewModel = provider.settingsConfig.modelCatalog?.autoReviewModel;
+  const reviewUnavailable =
+    !!autoReviewModel &&
+    verified !== null &&
+    !verified.includes(autoReviewModel);
   async function fetch() {
     setLoading(true);
     setError("");
@@ -93,7 +98,7 @@ function ModelSelectionDraft({
             false,
             undefined,
             undefined,
-            { apiFormat: connection.protocol },
+            { apiFormat: connection.protocol, providerOrder: true },
           );
       if (!mounted.current) return;
       const ids = [
@@ -120,15 +125,24 @@ function ModelSelectionDraft({
         );
         return;
       }
-      setVerified(ids);
-      setAvailable(
-        [...new Set([...selected, ...ids])].filter(
-          (id) => !removed.current.has(id),
-        ),
+      const nextAvailable = ids.filter((id) => !removed.current.has(id));
+      const nextSelected = nextAvailable.filter(
+        (id) => !deselected.current.has(id),
       );
-      availableBeforeEdits.current = [
-        ...new Set([...saved.current.selected, ...ids]),
-      ];
+      const nextDefault = nextSelected.includes(defaultModel)
+        ? defaultModel
+        : (nextSelected[0] ?? "");
+      setVerified(ids);
+      setAvailable(nextAvailable);
+      setSelected(nextSelected);
+      setDefaultModel(nextDefault);
+      setDirty(
+        nextDefault !== saved.current.defaultModel ||
+          nextSelected.length !== saved.current.selected.length ||
+          nextSelected.some(
+            (id, index) => id !== saved.current.selected[index],
+          ),
+      );
     } catch {
       if (mounted.current)
         setError(
@@ -168,7 +182,7 @@ function ModelSelectionDraft({
           .map((model) => {
             const isDefault = model === defaultModel;
             const isAutoReview =
-              provider.settingsConfig.modelCatalog?.autoReviewModel === model;
+              autoReviewModel === model && !reviewUnavailable;
             const cannotRemove = isDefault || isAutoReview;
             const removeTitle = isDefault
               ? "请先选择其他默认模型"
@@ -183,6 +197,7 @@ function ModelSelectionDraft({
                     checked={selected.includes(model)}
                     disabled={
                       busy ||
+                      isAutoReview ||
                       (model === defaultModel &&
                         (verified === null || verified.includes(model))) ||
                       (!selected.includes(model) &&
@@ -190,6 +205,8 @@ function ModelSelectionDraft({
                         !verified.includes(model))
                     }
                     onChange={(e) => {
+                      if (e.target.checked) deselected.current.delete(model);
+                      else deselected.current.add(model);
                       setSelected(
                         e.target.checked
                           ? [...selected, model]
@@ -270,7 +287,12 @@ function ModelSelectionDraft({
             onClick={() => {
               const m = modelInput.trim();
               removed.current.delete(m);
-              setAvailable([...new Set([...available, m])]);
+              deselected.current.delete(m);
+              setAvailable(
+                verified === null
+                  ? [...new Set([...available, m])]
+                  : verified.filter((id) => available.includes(id) || id === m),
+              );
               setSelected([...new Set([...selected, m])]);
               if (!defaultModel) setDefaultModel(m);
               setModelInput("");
@@ -283,6 +305,9 @@ function ModelSelectionDraft({
       )}
       {invalid && (
         <p role="alert">所选模型已不可用，请取消勾选并重新选择默认模型。</p>
+      )}
+      {reviewUnavailable && dirty && (
+        <p role="status">审批模型已不可用，保存后将使用 Codex 默认审批模型。</p>
       )}
       {!validDefault && <p role="alert">请选择一个已勾选的默认模型。</p>}
       {error && (
@@ -297,9 +322,12 @@ function ModelSelectionDraft({
             disabled={busy}
             onClick={() => {
               setSelected(saved.current.selected);
-              setAvailable(availableBeforeEdits.current);
+              setAvailable([
+                ...new Set([...(verified ?? []), ...saved.current.selected]),
+              ]);
               setDefaultModel(saved.current.defaultModel);
               removed.current.clear();
+              deselected.current.clear();
               setModelInput("");
               setError("");
               setDirty(false);
@@ -314,18 +342,17 @@ function ModelSelectionDraft({
               setSaving(true);
               setError("");
               try {
+                const ordered = available.filter((id) => selected.includes(id));
                 await onSave(
                   setCodexModels(
                     provider,
-                    selected,
+                    ordered,
                     defaultModel,
                     verified ?? undefined,
                   ),
                 );
                 if (mounted.current) {
-                  saved.current = { selected: [...selected], defaultModel };
-                  availableBeforeEdits.current = [...available];
-                  removed.current.clear();
+                  saved.current = { selected: ordered, defaultModel };
                   setDirty(false);
                 }
               } catch {

@@ -7,7 +7,7 @@ use super::{
 use crate::{provider::ManagedBinding, services::model_fetch::FetchedModel};
 use serde::Deserialize;
 use std::{
-    collections::{BTreeSet, HashMap},
+    collections::{HashMap, HashSet},
     sync::{Arc, Mutex, OnceLock},
     time::{Duration, Instant},
 };
@@ -123,7 +123,8 @@ fn project(bytes: &[u8], secret: &str) -> Result<Vec<FetchedModel>, String> {
     if catalog.data.len() > 10000 {
         return Err("模型目录超出容量限制".into());
     }
-    let mut ids = BTreeSet::new();
+    let mut seen = HashSet::new();
+    let mut models = Vec::new();
     for entry in catalog.data {
         if entry.id.is_empty()
             || entry.id.len() > 256
@@ -133,12 +134,14 @@ fn project(bytes: &[u8], secret: &str) -> Result<Vec<FetchedModel>, String> {
         {
             return Err("模型目录包含无效标识".into());
         }
-        ids.insert(entry.id);
+        if seen.insert(entry.id.clone()) {
+            models.push(FetchedModel {
+                id: entry.id,
+                owned_by: None,
+            });
+        }
     }
-    Ok(ids
-        .into_iter()
-        .map(|id| FetchedModel { id, owned_by: None })
-        .collect())
+    Ok(models)
 }
 
 /// Compatibility entry: all calls share the process gateway request budget.
@@ -431,7 +434,7 @@ mod tests {
         let result = project(br#"{"data":[{"id":"model-b","key":"fixture-secret"},{"id":"model-a"},{"id":"model-b"}]}"#, "fixture-secret").unwrap();
         assert_eq!(
             result.iter().map(|x| x.id.as_str()).collect::<Vec<_>>(),
-            vec!["model-a", "model-b"]
+            vec!["model-b", "model-a"]
         );
         assert!(!serde_json::to_string(&result)
             .unwrap()

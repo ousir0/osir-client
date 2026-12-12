@@ -474,6 +474,13 @@ export function buildConnection(
     c.auth = { ...c.auth, OPENAI_API_KEY: apiKey };
     p.meta = { ...p.meta, apiFormat: input.protocol };
     const models = c.modelCatalog?.models || [];
+    if (catalog?.length) {
+      // The connection editor also accepts a manually specified model ID.
+      const selection = catalog.includes(model)
+        ? [...catalog]
+        : [...catalog, model];
+      return setCodexModels(p, selection, model, selection);
+    }
     if (!models.some((x: { model: string }) => x.model === model))
       c.modelCatalog = { ...c.modelCatalog, models: [...models, { model }] };
   } else if (app === "dsh") {
@@ -622,10 +629,13 @@ export function setCodexModels(
   const p = structuredClone(previous);
   const catalog = p.settingsConfig.modelCatalog || {};
   const old = catalog.models || [];
-  if (catalog.autoReviewModel && !models.includes(catalog.autoReviewModel))
-    throw new Error(
-      "该模型用于自动审批，暂不能移除。请保留该模型，或先在 Codex 配置中更改审批模型。",
-    );
+  if (catalog.autoReviewModel && !models.includes(catalog.autoReviewModel)) {
+    if (!availableModels || availableModels.includes(catalog.autoReviewModel))
+      throw new Error(
+        "该模型用于自动审批，暂不能移除。请保留该模型，或先在 Codex 配置中更改审批模型。",
+      );
+    delete catalog.autoReviewModel;
+  }
   p.settingsConfig.modelCatalog = {
     ...catalog,
     models: models.map(

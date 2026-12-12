@@ -262,7 +262,7 @@ export function ConnectionDrawer({
                 false,
                 undefined,
                 undefined,
-                { apiFormat },
+                { apiFormat, providerOrder: tool === "codex" },
               );
       const modelIds = [
         ...new Set(
@@ -286,7 +286,7 @@ export function ConnectionDrawer({
           model: defaultConnectionModel(tool, modelIds, draft.model),
         };
         setDraft(next);
-        if (usesProviderModelCatalog(tool)) {
+        if (usesProviderModelCatalog(tool) || (!managed && tool === "codex")) {
           const changed =
             !provider ||
             !provider.settingsConfig.modelCatalog ||
@@ -439,7 +439,7 @@ export function ConnectionDrawer({
         provider && editBase
           ? { ...provider, settingsConfig: editBase }
           : provider,
-        usesProviderModelCatalog(tool) ? models : undefined,
+        usesProviderModelCatalog(tool) || tool === "codex" ? models : undefined,
       );
       const configured = applyConnectionContext(
         result,

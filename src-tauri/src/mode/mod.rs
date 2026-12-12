@@ -3,6 +3,7 @@
 
 #[doc(hidden)]
 pub mod anywhere_binding;
+pub(crate) mod codex_catalog;
 pub mod contract;
 pub mod controller;
 pub mod current;

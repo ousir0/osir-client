@@ -850,6 +850,9 @@ pub(crate) fn plan(
             effort.as_deref(),
         ));
     }
+    let protect_catalog = (crate::distribution::is_osir() || identity_state.is_some())
+        && matches!(target, Target::Proxy { .. })
+        && stack_catalog.is_some();
     let catalog = match (stack_catalog, provider, &projection) {
         (Some(catalog), _, _) => {
             // 窗口类全局键会覆盖目录里的每一行，改由各家写进自己的行。
@@ -892,13 +895,16 @@ pub(crate) fn plan(
         AuthGoal::Official(row_auth) => codex_login::official_login_requirement(row_auth),
         _ => None,
     };
-    let contract = contract_of(
+    let mut contract = contract_of(
         target,
         &config,
         catalog.as_deref(),
         prepared,
         official_login.as_deref(),
     );
+    if protect_catalog {
+        contract.codex_catalog_digest = digest(catalog.as_deref());
+    }
     Ok(Planned {
         direct_provider: match target {
             Target::Direct(provider) => provider.cloned(),
@@ -1235,9 +1241,6 @@ fn stack_catalog(
 /// stable, including when several providers publish the same upstream model.
 fn order_stack_catalog(route: &Provider, stack: &[Member], catalog: &mut Value) {
     use crate::mode::stack::{decode, Decoded};
-    if route.sort_index.is_none() && stack.iter().all(|m| m.provider.sort_index.is_none()) {
-        return;
-    }
     let mut order: Vec<_> = stack
         .iter()
         .map(|m| (&m.provider, Some(m.key.as_str())))
@@ -1245,7 +1248,7 @@ fn order_stack_catalog(route: &Provider, stack: &[Member], catalog: &mut Value) 
     if !order.iter().any(|(p, _)| p.id == route.id) {
         order.insert(0, (route, None));
     }
-    order.sort_by_key(|(p, _)| p.sort_index.unwrap_or(999999));
+    order.sort_by_key(|(p, _)| (p.sort_index.is_none(), p.sort_index));
     let rank = |row: &Value| -> usize {
         let Some(slug) = row.get("slug").and_then(Value::as_str) else {
             return usize::MAX;
@@ -1356,6 +1359,7 @@ fn contract_of(
     Contract {
         version: CONTRACT_VERSION,
         key,
+        codex_catalog_digest: None,
         exclusive: config
             .exclusive
             .iter()
@@ -1627,6 +1631,12 @@ pub(crate) fn run_with_edits(
                 .map_err(|e| AppError::Message(format!("序列化 Codex 登录暂存失败: {e}")))
         })
         .transpose()?;
+    let shadow_patch = planned
+        .catalog
+        .as_ref()
+        .filter(|_| planned.contract.codex_catalog_digest.is_some())
+        .cloned()
+        .map(WholeFile::Write);
     let catalog_patch = planned.catalog.map(WholeFile::Write);
     // 先应用编辑器里的全局改动（有的话），再换关键字段。
     let mut config_steps: Vec<&dyn TomlDocPatch> = Vec::new();
@@ -1649,6 +1659,12 @@ pub(crate) fn run_with_edits(
         file: LiveFile::private(get_codex_config_path()),
         patch: &config_patch,
     });
+    if let Some(patch) = &shadow_patch {
+        changes.push(FileChange {
+            file: LiveFile::private(store.file(crate::mode::codex_catalog::SNAPSHOT_FILENAME)),
+            patch,
+        });
+    }
     if let Some(patch) = &catalog_patch {
         changes.push(FileChange {
             file: LiveFile::shared(get_codex_model_catalog_path()),

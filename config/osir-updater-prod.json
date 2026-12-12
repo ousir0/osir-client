@@ -4,5 +4,5 @@
   "pubkey": "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IDhGMzkyQUZBNzAwQ0VEQzcKUldUSDdReHcraW81anhGajdiVzVzMnBaRXFsdUx6bHJhNjFDWVprckFYR0JRRkVBUm5EWGlUSW0K",
   "endpoint": "https://osirclaw.com/api/v1/osir-client/updater/prod.json",
   "downloadBaseUrl": "https://osirclaw.com/client-release/",
-  "notes": "修复 Claude Code 中默认模型显示错误，以及选择 Fable 后切换到 Opus 的问题。"
+  "notes": "修复 Codex 模型选择器混入旧模型的问题，同一供应商的模型现在连续显示。获取模型时按最新目录更新顺序，新增对话模型默认勾选。更新后请重新打开已运行的 Codex。"
 }

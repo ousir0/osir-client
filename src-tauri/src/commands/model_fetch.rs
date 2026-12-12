@@ -186,6 +186,7 @@ pub async fn fetch_models_for_config(
     custom_user_agent: Option<String>,
     api_format: Option<String>,
     request_headers: Option<BTreeMap<String, String>>,
+    provider_order: Option<bool>,
 ) -> Result<Vec<FetchedModel>, String> {
     // 与转发 / 检测路径共用 parse_custom_user_agent：非法 UA 静默忽略（不阻断取模型）。
     let user_agent = crate::provider::parse_custom_user_agent(custom_user_agent.as_deref())
@@ -199,6 +200,7 @@ pub async fn fetch_models_for_config(
         user_agent,
         api_format.as_deref(),
         request_headers.as_ref(),
+        provider_order.unwrap_or(false),
     )
     .await
 }
@@ -224,7 +226,7 @@ pub async fn fetch_dsh_models_for_provider(
         native_api,
     )
     .map_err(|_| "连接已修改或密钥暂不可用，请填写密钥后重试。".to_string())?;
-    model_fetch::fetch_models(&base_url, &key, false, None, None, Some(&api_format), None)
+    model_fetch::fetch_models(&base_url, &key, false, None, None, Some(&api_format), None, false)
         .await
         .map_err(|_| "获取模型失败，请检查连接和服务状态后重试。".into())
 }

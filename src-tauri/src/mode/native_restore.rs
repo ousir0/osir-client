@@ -358,7 +358,18 @@ fn is_same_codex_login(before: &[u8], current: &[u8]) -> Option<bool> {
 }
 
 fn matches(app: &AppType, record: &Record) -> Result<bool, String> {
+    matches_except_catalog(app, record, None)
+}
+
+fn matches_except_catalog(
+    app: &AppType,
+    record: &Record,
+    replaced_catalog: Option<&std::path::Path>,
+) -> Result<bool, String> {
     record.files.iter().try_fold(true, |ok, file| {
+        if replaced_catalog == Some(file.path.as_path()) {
+            return Ok(ok);
+        }
         let bytes = engine::read_current(&file.path).map_err(|_| failure())?;
         let exact = engine::digest(bytes.as_deref()) == file.expected;
         // Codex can rotate its own official credentials while attached. Only
@@ -418,13 +429,41 @@ pub(crate) fn transaction(
         }
         None => return Ok(None),
     };
-    if record.applying || !matches(&app, &record).map_err(|_| fail())? {
+    let restoring = target.extra.get("nativeRestore").and_then(|v| v.as_bool()) == Some(true);
+    // Older versions could leave a foreign write in the live catalog after
+    // attaching. Only a new, verified Stack publication can supersede that
+    // output. The original native bytes and every other guard remain intact.
+    let replaced_catalog = if app == AppType::Codex && record.active && !restoring {
+        let path = crate::codex_config::get_codex_model_catalog_path();
+        let new_digest = target
+            .state
+            .as_ref()
+            .filter(|mode| mode.is_proxy() && mode.attached)
+            .and_then(|mode| mode.contract.as_ref())
+            .and_then(|contract| contract.codex_catalog_digest.as_deref());
+        let catalog_post = plans
+            .iter()
+            .find(|(plan, _)| plan.file.path == path)
+            .and_then(|(plan, _)| plan.planned.as_deref());
+        if new_digest.is_some()
+            && catalog_post == new_digest
+            && crate::mode::codex_catalog::owns_live_catalog(store)?
+        {
+            Some(path)
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    if record.applying
+        || !matches_except_catalog(&app, &record, replaced_catalog.as_deref()).map_err(|_| fail())?
+    {
         return Err(fail());
     }
-    let restoring = target.extra.get("nativeRestore").and_then(|v| v.as_bool()) == Some(true);
     for file in &mut record.files {
         if let Some((plan, _)) = plans.iter().find(|(p, _)| p.file.path == file.path) {
-            if plan.pre != file.expected {
+            if plan.pre != file.expected && replaced_catalog.as_ref() != Some(&file.path) {
                 return Err(fail());
             }
             if !restoring {

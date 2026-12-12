@@ -33,6 +33,7 @@ pub fn claude(projection: &ClaudeProjection) -> Contract {
     }
     Contract {
         version: CONTRACT_VERSION,
+        codex_catalog_digest: None,
         key: key_of(&parts),
         exclusive: projection.exclusive.clone(),
     }
@@ -42,6 +43,7 @@ pub fn claude(projection: &ClaudeProjection) -> Contract {
 pub fn gemini(projection: &GeminiProjection) -> Contract {
     Contract {
         version: CONTRACT_VERSION,
+        codex_catalog_digest: None,
         key: key_of(&json!({
             "app": "gemini",
             "version": CONTRACT_VERSION,
@@ -56,6 +58,7 @@ pub fn gemini(projection: &GeminiProjection) -> Contract {
 pub fn grok(projection: &GrokProjection) -> Contract {
     Contract {
         version: CONTRACT_VERSION,
+        codex_catalog_digest: None,
         key: key_of(&json!({
             "app": "grokbuild",
             "version": CONTRACT_VERSION,
@@ -70,6 +73,7 @@ pub fn grok(projection: &GrokProjection) -> Contract {
 pub fn claude_desktop(profile: &Value) -> Contract {
     Contract {
         version: CONTRACT_VERSION,
+        codex_catalog_digest: None,
         key: key_of(&json!({
             "app": "claude-desktop",
             "version": CONTRACT_VERSION,
