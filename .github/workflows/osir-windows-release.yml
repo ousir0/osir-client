@@ -1,4 +1,4 @@
-name: Verify official Codex Windows installers
+name: Verify WorkBuddy package and installed identity
 on:
   workflow_dispatch:
 permissions:
@@ -7,34 +7,28 @@ jobs:
   verify:
     runs-on: windows-2022
     timeout-minutes: 25
-    strategy:
-      fail-fast: false
-      matrix:
-        arch: [x64, arm64]
     steps:
-      - name: Check official MSIX identity, package digest and Marketplace signature
+      - name: Verify vendor, install in disposable runner only and read installed application identity
         shell: powershell
-        env:
-          TARGET_ARCH: ${{ matrix.arch }}
         run: |
-          $ErrorActionPreference = 'Stop'
-          $arch = $env:TARGET_ARCH
-          $size = @{x64=776539121; arm64=800514637}[$arch]
-          $file = Join-Path $env:RUNNER_TEMP "ChatGPT-$arch.msix"
-          curl.exe --proto '=https' --retry 2 --max-filesize "$size" --max-time 1000 -fsS -o "$file" "https://persistent.oaistatic.com/codex-app-prod/ChatGPT-$arch.msix"
-          if ($LASTEXITCODE -ne 0 -or (Get-Item -LiteralPath $file).Length -ne $size) { throw 'Size mismatch' }
-          $digest = (Get-FileHash -LiteralPath $file -Algorithm SHA256).Hash.ToLowerInvariant()
-          $signature = Get-AuthenticodeSignature -LiteralPath $file
-          $publisher = 'CN=50BDFD77-8903-4850-9FFE-6E8522F64D5B'
-          if ($signature.Status -ne 'Valid' -or $signature.SignerCertificate.Subject -ne $publisher -or $signature.SignerCertificate.Issuer -notmatch '(^|,\s*)CN=Microsoft Marketplace CA' -or $signature.SignerCertificate.Issuer -notmatch '(^|,\s*)O=Microsoft Corporation(,|$)') { throw 'Marketplace signing mismatch' }
-          Add-Type -AssemblyName System.IO.Compression.FileSystem
-          $archive = [IO.Compression.ZipFile]::OpenRead($file)
-          try {
-            $entry=$archive.GetEntry('AppxManifest.xml')
-            if (!$entry -or $entry.Length -gt 1048576) { throw 'Missing package identity' }
-            $reader = New-Object System.IO.StreamReader($entry.Open())
-            try { [xml]$doc = $reader.ReadToEnd() } finally { $reader.Dispose() }
-            $id = $doc.Package.Identity
-            if ($id.Name -ne 'OpenAI.Codex' -or $id.Publisher -ne $publisher -or $id.Version -ne '26.1212.4238.0' -or $id.ProcessorArchitecture -ne $arch) { throw 'Manifest mismatch' }
-          } finally { $archive.Dispose() }
-          Write-Output "VERIFIED $arch $size $digest Marketplace 26.1212.4238.0"
+          $ErrorActionPreference='Stop'
+          $file = Join-Path $env:RUNNER_TEMP 'WorkBuddy-setup.exe'
+          $url='https://download.codebuddy.cn/workbuddy/saas/win32-x64-user/WorkBuddy-win32-x64-user-5.13.1.46203104-61cd03a9.exe'
+          $expected='81de6aa9598cd65f5f3456553d17e80184ed20d0fbd8fb247dace64d967c3131'
+          curl.exe --proto '=https' --retry 2 --max-filesize 469805736 --max-time 900 -fsS -o "$file" "$url"
+          if ($LASTEXITCODE -ne 0 -or (Get-Item -LiteralPath $file).Length -ne 469805736 -or (Get-FileHash -LiteralPath $file -Algorithm SHA256).Hash -ne $expected) { throw 'Unexpected installer bytes' }
+          function Confirm-WorkBuddySignature([string]$Path) {
+            $sig = Get-AuthenticodeSignature -LiteralPath $Path
+            if ($sig.Status -ne 'Valid' -or $sig.SignerCertificate.GetNameInfo('SimpleName',$false) -ne 'Tencent Technology (Shenzhen) Company Limited') { throw 'Failed signature verification' }
+            $v=(Get-Item -LiteralPath $Path).VersionInfo
+            Write-Output "VERIFIED $($sig.Status) product=$($v.ProductName) version=$($v.ProductVersion) description=$($v.FileDescription)"
+          }
+          Confirm-WorkBuddySignature $file
+          $install = Start-Process -FilePath $file -ArgumentList '/VERYSILENT','/SUPPRESSMSGBOXES','/NORESTART','/MERGETASKS=!runcode,!desktopicon','/SP-' -PassThru
+          if (!$install.WaitForExit(150000) -or $install.ExitCode -ne 0) { throw 'Installer did not finish successfully' }
+          $items = @(Get-ChildItem 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall' | Get-ItemProperty | Where-Object { $_.DisplayName -match 'WorkBuddy' })
+          if ($items.Count -ne 1) { throw 'Missing or ambiguous registration' }
+          $item = $items[0]
+          Write-Output "REGISTERED name=$($item.DisplayName) version=$($item.DisplayVersion) publisher=$($item.Publisher) root=$($item.InstallLocation) icon=$($item.DisplayIcon) id=$($item.PSChildName)"
+          $entry = Join-Path $item.InstallLocation 'WorkBuddy.exe'
+          Confirm-WorkBuddySignature $entry
