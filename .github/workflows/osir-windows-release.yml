@@ -34,5 +34,49 @@ jobs:
           $entry = Join-Path $root 'WorkBuddy.exe'
           if ($item.DisplayIcon -ne "$entry,0" -or $item.Publisher -ne 'Tencent Technology (Shenzhen) Company Limited') { throw 'Unexpected registration' }
           Confirm-WorkBuddySignature $entry
-          Get-ChildItem -LiteralPath $root -Filter '*.exe' | ForEach-Object { Write-Output "APP $($_.Name) product=$($_.VersionInfo.ProductName) version=$($_.VersionInfo.ProductVersion)" }
-          Get-Process -Name 'WorkBuddy*' -ErrorAction SilentlyContinue | Select-Object -First 7 -Property Name,Path,MainWindowHandle | Format-List
+          $detected= @((& {
+            $root = Join-Path $env:LOCALAPPDATA 'Programs\WorkBuddy'
+            $file = Join-Path $root 'WorkBuddy.exe'
+            $key = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\BFD312E9-1019-4F57-9F44-F86246833B50'
+            if (Test-Path -LiteralPath $key) {
+                $entry=Get-ItemProperty -LiteralPath $key -ErrorAction Stop
+                if ($entry.Publisher -ne 'Tencent Technology (Shenzhen) Company Limited' -or $entry.DisplayName -notmatch '^WorkBuddy( |$)') { throw 'registration' }
+                if ($entry.DisplayIcon) {
+                    $file=([string]$entry.DisplayIcon -replace ',[0-9]+$','').Trim('"')
+                    if ($file -notmatch '^[A-Za-z]:\\' -or [IO.Path]::GetFileName($file) -ne 'WorkBuddy.exe' -or [IO.Path]::GetFullPath($file) -ne $file) { throw 'path' }
+                    $root=Split-Path -Parent $file
+                }
+            }
+            $result = @()
+            if (Test-Path -LiteralPath $file -PathType Leaf) {
+                $signature=Get-AuthenticodeSignature -LiteralPath $file -ErrorAction Stop
+                $publisher=$signature.SignerCertificate.GetNameInfo('SimpleName',$false)
+                $item=Get-Item -LiteralPath $file -ErrorAction Stop
+                if ($signature.Status -ne 'Valid' -or $publisher -ne 'Tencent Technology (Shenzhen) Company Limited' -or $item.VersionInfo.ProductName -ne 'WorkBuddy' -or ($item.Attributes -band [IO.FileAttributes]::ReparsePoint)) { throw 'identity' }
+                $result += @{
+                    root=$root; executable=$file; relative='WorkBuddy.exe'
+                    version=[string]$item.VersionInfo.ProductVersion; publisher=$publisher
+                    family=$null; appId=$null; protocol=$false; package=$null
+                }
+            } elseif (Test-Path -LiteralPath $key) { throw 'incomplete installation' }
+            ConvertTo-Json -InputObject @($result) -Depth 5 -Compress
+          }) | ConvertFrom-Json | ForEach-Object { $_ })
+          if ($detected.Count -ne 1 -or $detected[0].executable -ne $entry -or $detected[0].version -ne '5.13.1.0') { throw 'The client did not recognize the installed package' }
+          Write-Output 'Verified the production discovery result'
+          $installed=Get-ChildItem -LiteralPath $root -Filter 'WorkBuddy*.exe' -Recurse -File
+          foreach ($program in $installed) {
+            if ($program.Name -match '^WorkBuddy(-app)?.exe$') {
+              Write-Output "Installed: $($program.FullName.Substring($root.Length))"
+              Confirm-WorkBuddySignature $program.FullName
+            }
+          }
+          $launch=Start-Process -FilePath $entry -PassThru
+          for ($i=0; $i -lt 30; $i++) {
+            Start-Sleep -Seconds 2
+            $apps=@(Get-Process -Name 'WorkBuddy*' -ErrorAction SilentlyContinue | Where-Object { $_.Path -and $_.Path.StartsWith($root+'\',[StringComparison]::OrdinalIgnoreCase) })
+            foreach ($app in ($apps | Group-Object Path)) {
+               Write-Output "Process: $($app.Name.Substring($root.Length)) count=$($app.Count) windows=$(@($app.Group | Where-Object { $_.MainWindowHandle -ne 0 }).Count)"
+            }
+            if (@($apps | Where-Object { $_.MainWindowHandle -ne 0 }).Count -gt 0 -and $i -ge 5) { break }
+          }
+          if (!@($apps | Where-Object { $_.MainWindowHandle -ne 0 }).Count) { throw 'No visible WorkBuddy window' }
