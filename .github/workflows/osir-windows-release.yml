@@ -53,8 +53,24 @@ jobs:
                 $publisher=$signature.SignerCertificate.GetNameInfo('SimpleName',$false)
                 $item=Get-Item -LiteralPath $file -ErrorAction Stop
                 if ($signature.Status -ne 'Valid' -or $publisher -ne 'Tencent Technology (Shenzhen) Company Limited' -or $item.VersionInfo.ProductName -ne 'WorkBuddy' -or ($item.Attributes -band [IO.FileAttributes]::ReparsePoint)) { throw 'identity' }
+                $version=[string]$item.VersionInfo.ProductVersion
+                if ($version -notmatch '^(\d+\.\d+\.\d+)(\.\d+)?$') { throw 'version' }
+                $versionDir=$Matches[1]
+                $versions=Join-Path $root 'versions'
+                $window=$null
+                if (Test-Path -LiteralPath $versions) {
+                    $dir=Join-Path $versions $versionDir
+                    $window=Join-Path $dir 'WorkBuddy-app.exe'
+                    foreach ($part in @($versions,$dir,$window)) {
+                        $partInfo=Get-Item -LiteralPath $part -ErrorAction Stop
+                        if ($partInfo.Attributes -band [IO.FileAttributes]::ReparsePoint) { throw 'path' }
+                    }
+                    $windowSignature=Get-AuthenticodeSignature -LiteralPath $window -ErrorAction Stop
+                    $v=(Get-Item -LiteralPath $window -ErrorAction Stop).VersionInfo
+                    if ($windowSignature.Status -ne 'Valid' -or $windowSignature.SignerCertificate.GetNameInfo('SimpleName',$false) -ne $publisher -or $v.ProductName -ne 'WorkBuddy' -or $v.ProductVersion -ne $version) { throw 'window identity' }
+                }
                 $result += @{
-                    root=$root; executable=$file; relative='WorkBuddy.exe'
+                    root=$root; executable=$file; relative='WorkBuddy.exe'; windowExecutable=$window
                     version=[string]$item.VersionInfo.ProductVersion; publisher=$publisher
                     family=$null; appId=$null; protocol=$false; package=$null
                 }
@@ -80,3 +96,6 @@ jobs:
             if (@($apps | Where-Object { $_.MainWindowHandle -ne 0 }).Count -gt 0 -and $i -ge 5) { break }
           }
           if (!@($apps | Where-Object { $_.MainWindowHandle -ne 0 }).Count) { throw 'No visible WorkBuddy window' }
+          $windowProcess=@($apps | Where-Object { $_.MainWindowHandle -ne 0 })
+          if ($windowProcess.Count -lt 1 -or $windowProcess[0].Path -ne $detected[0].windowExecutable) { throw 'The visible window was not matched by the production detector' }
+          Write-Output 'Verified the production window process path matches the real window'
