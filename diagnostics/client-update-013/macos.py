@@ -35,12 +35,12 @@ baseline_hash = {
     "aarch64": "f1691b6aa662f27e87dfd5f0cf1d7628c7799de8e12820127e5db258b081c533",
     "x86_64": "062c49bd43c06474516f72937e753a8cf00f7cc38e51d157276b85f0576e85ac",
 }[arch]
-base_release = "prod-0.1.12.build.1" if scenario == "schema31" else "prod-0.1.14"
-base_version = "0.1.12+1" if scenario == "schema31" else "0.1.14"
+base_release = "prod-0.1.12.build.1" if scenario == "schema31" else "prod-0.1.15"
+base_version = "0.1.12+1" if scenario == "schema31" else "0.1.15"
 if scenario == "ordinary":
     baseline_hash = {
-        "aarch64": "97b84f9247c47421fd64776c31ff92e165d5025ca62d1b0db193798aef6a3a17",
-        "x86_64": "ecd7cdf9d10d60bfd2e566a4ae066b146181c25d9ecc34aa3ff16c4815d0ddcf",
+        "aarch64": "145dc13057e790436f5ae31133482876bfc635dc81bd138b8a9044d15d2dd433",
+        "x86_64": "74292c5182f829395615ac1c92ce6be07935c034e94b26346398a3316abbd780",
     }[arch]
 
 root = Path(os.environ["RUNNER_TEMP"]).resolve() / "osir-real-update"
@@ -53,6 +53,8 @@ root.mkdir(mode=0o700)
 out.mkdir(mode=0o700)
 
 preflight = candidate_dir == "-"
+public = os.environ.get("OSIR_PUBLIC_FEED") == "true"
+assert not (public and preflight)
 target = f"{arch}-apple-darwin"
 archive = root / "baseline.tar.gz"
 objects = "https://osirvedio.cn-nb1.rains3.com/osir-client/releases"
@@ -73,13 +75,13 @@ if preflight:
 else:
     files = Path(candidate_dir).resolve()
     manifest = json.loads((files / f"manifest-{arch}.json").read_text())
-    assert (manifest["version"], manifest["channel"], manifest["target"]) == ("0.1.15", "prod", target)
+    assert (manifest["version"], manifest["channel"], manifest["target"]) == ("0.1.16", "prod", target)
     provenance = manifest["sourceProvenance"]
-    assert provenance["git"]["head"] == "d4f50d77bf6e86824c8e6e3af1e59ae138126ec2"
-    assert provenance["sourceSha256"] == "13c2b1f57413aff1b8129211ea57bd69bca7bfd75e1ed751274ee1623d348ea9"
+    assert provenance["git"]["head"] == "4a02b73a70c2e210fb7e302c68e2eb5a48afe382"
+    assert provenance["sourceSha256"] == "78e6298dbb7fcddab44300025e430d513ff4f1dc32a6c0a99fd9efd7301ef95b"
     assert provenance["verifiedAtEnd"] is True
     expected_archive = manifest["updaterArtifact"]
-    assert expected_archive["name"] == f"OSIR-Client-prod-0.1.15-{target}.app.tar.gz"
+    assert expected_archive["name"] == f"OSIR-Client-prod-0.1.16-{target}.app.tar.gz"
     candidate = files / expected_archive["name"]
     assert hash_of(candidate) == expected_archive["sha256"]
     signature = candidate.with_name(candidate.name + ".sig").read_text().strip()
@@ -91,26 +93,27 @@ run("swiftc", sources / "macos-click.swift", "-o", clicker, timeout=150)
 run("swiftc", sources / "macos-window.swift", "-o", window_probe, timeout=150)
 
 host = "osirclaw.com"
-ca = root / "ca.pem"
-ca_key = root / "ca-key.pem"
-server_key, server_cert, csr = (root / name for name in ("server-key.pem", "server.pem", "server.csr"))
-extensions = root / "extensions.cnf"
-ext_contents = f"subjectAltName=DNS:{host}\nextendedKeyUsage=serverAuth\nkeyUsage=digitalSignature,keyEncipherment\n"
-extensions.write_text(ext_contents)
-ca_config = root / "ca.cnf"
-ca_config.write_text("[req]\ndistinguished_name=dn\nx509_extensions=ca\nprompt=no\n"
-                     "[dn]\nCN=OSIR disposable update acceptance CA\n"
-                     "[ca]\nbasicConstraints=critical,CA:TRUE\nkeyUsage=critical,keyCertSign,cRLSign\n")
-run("openssl", "req", "-x509", "-newkey", "rsa:2048", "-sha256", "-nodes", "-days", "2",
-    "-config", ca_config, "-keyout", ca_key, "-out", ca)
-run("openssl", "req", "-new", "-newkey", "rsa:2048", "-nodes", "-subj", f"/CN={host}",
-    "-keyout", server_key, "-out", csr)
-run("openssl", "x509", "-req", "-sha256", "-days", "2", "-in", csr, "-CA", ca,
-    "-CAkey", ca_key, "-CAcreateserial", "-extfile", extensions, "-out", server_cert)
-keychain = "/Library/Keychains/System.keychain"
-ca_hash = run("openssl", "x509", "-noout", "-fingerprint", "-sha1", "-in", ca,
-              capture_output=True, text=True).stdout.strip().split("=", 1)[1].replace(":", "")
-assert re.fullmatch(r"[A-F0-9]{40}", ca_hash)
+if not public:
+    ca = root / "ca.pem"
+    ca_key = root / "ca-key.pem"
+    server_key, server_cert, csr = (root / name for name in ("server-key.pem", "server.pem", "server.csr"))
+    extensions = root / "extensions.cnf"
+    ext_contents = f"subjectAltName=DNS:{host}\nextendedKeyUsage=serverAuth\nkeyUsage=digitalSignature,keyEncipherment\n"
+    extensions.write_text(ext_contents)
+    ca_config = root / "ca.cnf"
+    ca_config.write_text("[req]\ndistinguished_name=dn\nx509_extensions=ca\nprompt=no\n"
+                         "[dn]\nCN=OSIR disposable update acceptance CA\n"
+                         "[ca]\nbasicConstraints=critical,CA:TRUE\nkeyUsage=critical,keyCertSign,cRLSign\n")
+    run("openssl", "req", "-x509", "-newkey", "rsa:2048", "-sha256", "-nodes", "-days", "2",
+        "-config", ca_config, "-keyout", ca_key, "-out", ca)
+    run("openssl", "req", "-new", "-newkey", "rsa:2048", "-nodes", "-subj", f"/CN={host}",
+        "-keyout", server_key, "-out", csr)
+    run("openssl", "x509", "-req", "-sha256", "-days", "2", "-in", csr, "-CA", ca,
+        "-CAkey", ca_key, "-CAcreateserial", "-extfile", extensions, "-out", server_cert)
+    keychain = "/Library/Keychains/System.keychain"
+    ca_hash = run("openssl", "x509", "-noout", "-fingerprint", "-sha1", "-in", ca,
+                  capture_output=True, text=True).stdout.strip().split("=", 1)[1].replace(":", "")
+    assert re.fullmatch(r"[A-F0-9]{40}", ca_hash)
 hosts = Path("/etc/hosts")
 original_hosts = hosts.read_bytes()
 assert host.encode() not in original_hosts
@@ -152,37 +155,45 @@ try:
             time.sleep(1)
         else:
             raise AssertionError(
-                f"The 0.1.14 baseline did not initialize schema 31 and open a window (schema: {schema_version})"
+                f"The 0.1.15 baseline did not initialize schema 31 and open a window (schema: {schema_version})"
             )
         terminate(baseline)
     database_check("prepare")
-    stage("Trusting the isolated test feed's certificate")
-    run("sudo", "-n", "security", "add-trusted-cert", "-d", "-r", "trustRoot", "-k", keychain, ca)
-    installed_ca = True
-    run("sudo", "-n", "tee", "-a", hosts, input=f"\n127.0.0.1 {host}\n".encode(), stdout=subprocess.DEVNULL)
-    rewrote_hosts = True
-    run("sudo", "-n", "dscacheutil", "-flushcache")
-    feed_env = [
-        f"UPDATER_SIGNATURE={signature}",
-        f"OSIR_ACCEPTANCE_PLATFORM={platform}",
-        f"OSIR_BASELINE_PREFLIGHT={int(preflight)}",
-    ]
-    feed_proc = subprocess.Popen(
-        ["sudo", "-n", "env", *feed_env, sys.executable, sources / "local-feed.py", root, candidate],
-        stdout=feed_log, stderr=feed_log,
-    )
-    for _ in range(20):
-        assert feed_proc.poll() is None, "The isolated HTTPS feed stopped"
-        response = subprocess.run(
-            ["/usr/bin/curl", "--fail", "--silent", "--noproxy", "*", "--max-time", "4",
-             f"https://{host}/api/v1/osir-client/updater/prod.json"],
-            capture_output=True,
-        )
-        if response.returncode == 0 and json.loads(response.stdout)["version"] == "0.1.15":
-            break
-        time.sleep(1)
+    if public:
+        stage("Checking the public OSIR feed before driving the actual updater")
+        feed = json.loads(run("curl", "--fail", "--silent", "--show-error", "--max-time", "35",
+                              f"https://{host}/api/v1/osir-client/updater/prod.json", capture_output=True).stdout)
+        assert feed["version"] == "0.1.16"
+        assert feed["platforms"][platform]["signature"] == signature
+        assert feed["platforms"][platform]["url"] == f"https://{host}/api/v1/osir-client/download/prod-0.1.16/{platform}/updater"
     else:
-        raise AssertionError("The isolated feed failed normal HTTPS validation")
+        stage("Trusting the isolated test feed's certificate")
+        run("sudo", "-n", "security", "add-trusted-cert", "-d", "-r", "trustRoot", "-k", keychain, ca)
+        installed_ca = True
+        run("sudo", "-n", "tee", "-a", hosts, input=f"\n127.0.0.1 {host}\n".encode(), stdout=subprocess.DEVNULL)
+        rewrote_hosts = True
+        run("sudo", "-n", "dscacheutil", "-flushcache")
+        feed_env = [
+            f"UPDATER_SIGNATURE={signature}",
+            f"OSIR_ACCEPTANCE_PLATFORM={platform}",
+            f"OSIR_BASELINE_PREFLIGHT={int(preflight)}",
+        ]
+        feed_proc = subprocess.Popen(
+            ["sudo", "-n", "env", *feed_env, sys.executable, sources / "local-feed.py", root, candidate],
+            stdout=feed_log, stderr=feed_log,
+        )
+        for _ in range(20):
+            assert feed_proc.poll() is None, "The isolated HTTPS feed stopped"
+            response = subprocess.run(
+                ["/usr/bin/curl", "--fail", "--silent", "--noproxy", "*", "--max-time", "4",
+                 f"https://{host}/api/v1/osir-client/updater/prod.json"],
+                capture_output=True,
+            )
+            if response.returncode == 0 and json.loads(response.stdout)["version"] == "0.1.16":
+                break
+            time.sleep(1)
+        else:
+            raise AssertionError("The isolated feed failed normal HTTPS validation")
     stage("Opening the production baseline and looking for the update button")
     env = {name: value for name, value in os.environ.items() if not name.lower().endswith("_proxy")}
     old = subprocess.Popen([binary], env=env, stdout=app_log, stderr=app_log)
@@ -191,7 +202,7 @@ try:
                  capture_output=True, text=True, timeout=105)
     except subprocess.CalledProcessError as error:
         raise RuntimeError(error.stderr.strip()) from error
-    report = {"passed": True, "scenario": scenario, "platform": platform, "fromVersion": base_version,
+    report = {"passed": True, "publicFeed": public, "scenario": scenario, "platform": platform, "fromVersion": base_version,
               "button": ui.stdout.strip(), "oldPid": old.pid, "realUiClick": not preflight}
     if not preflight:
         stage("Waiting for the signed application to install and reopen")
@@ -209,13 +220,14 @@ try:
             time.sleep(1)
         else:
             raise AssertionError("The expected signed application did not replace and reopen at the test path")
-        assert "candidate fully sent" in (out / "feed.log").read_text()
+        if not public:
+            assert "candidate fully sent" in (out / "feed.log").read_text()
         with (app / "Contents/Info.plist").open("rb") as plist:
-            assert plistlib.load(plist)["CFBundleShortVersionString"] == "0.1.15"
+            assert plistlib.load(plist)["CFBundleShortVersionString"] == "0.1.16"
         run("codesign", "--verify", "--deep", "--strict", app)
         database_check("verify")
         (out / "updated-window.json").write_text(json.dumps(result, indent=2))
-        report.update(toVersion="0.1.15", newPid=new_pid, installedExecutableSha256=expected_exe,
+        report.update(toVersion="0.1.16", newPid=new_pid, installedExecutableSha256=expected_exe,
                       updaterSha256=hash_of(candidate), automaticRestart=True,
                       sourceDatabaseBackupVerified=scenario == "schema31")
     run("screencapture", "-x", out / "window.png")

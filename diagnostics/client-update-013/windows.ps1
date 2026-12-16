@@ -7,6 +7,8 @@ param(
 )
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
+$usePublicFeed = $env:OSIR_PUBLIC_FEED -eq 'true'
+if ($usePublicFeed -and ($BaselinePreflight -or $Scenario -notin @('ordinary','schema31'))) { throw 'Public update verification requires a production baseline' }
 if (-not $IsWindows -or $env:GITHUB_ACTIONS -ne 'true' -or $env:RUNNER_OS -ne 'Windows' -or -not $env:RUNNER_TEMP) {
     throw 'A disposable GitHub-hosted Windows runner is required'
 }
@@ -30,14 +32,14 @@ $setup = $null
 if (-not $BaselinePreflight) {
     $manifestPath = Join-Path $Candidate 'build-manifest.json'
     $manifest = Get-Content -LiteralPath $manifestPath -Raw | ConvertFrom-Json
-    if ($manifest.version -ne '0.1.15' -or $manifest.channel -ne 'prod' -or
+    if ($manifest.version -ne '0.1.16' -or $manifest.channel -ne 'prod' -or
         $manifest.target -ne 'x86_64-pc-windows-msvc' -or
-        $manifest.sourceProvenance.sourceSha256 -ne '13c2b1f57413aff1b8129211ea57bd69bca7bfd75e1ed751274ee1623d348ea9' -or
-        $manifest.sourceProvenance.git.head -ne 'd4f50d77bf6e86824c8e6e3af1e59ae138126ec2' -or
+        $manifest.sourceProvenance.sourceSha256 -ne '78e6298dbb7fcddab44300025e430d513ff4f1dc32a6c0a99fd9efd7301ef95b' -or
+        $manifest.sourceProvenance.git.head -ne '4a02b73a70c2e210fb7e302c68e2eb5a48afe382' -or
         $manifest.sourceProvenance.verifiedAtEnd -ne $true -or
         $manifest.installerArtifact.sha256 -ne $env:INSTALLER_SHA256 -or
         $manifest.mainExecutableArtifact.sha256 -ne $env:EXECUTABLE_SHA256 -or
-        $manifest.installerArtifact.name -ne 'OSIR-Client-prod-0.1.15-x86_64-pc-windows-msvc-setup.exe') {
+        $manifest.installerArtifact.name -ne 'OSIR-Client-prod-0.1.16-x86_64-pc-windows-msvc-setup.exe') {
         throw 'Candidate manifest does not match local finalization'
     }
     $setup = (Resolve-Path (Join-Path $Candidate $manifest.installerArtifact.name)).Path
@@ -102,7 +104,7 @@ function Start-TestFeed {
     $serverConfig = Join-Path $root 'server-extensions.cnf'
     "subjectAltName=DNS:osirclaw.com`nextendedKeyUsage=serverAuth`nkeyUsage=digitalSignature,keyEncipherment" |
         Set-Content -LiteralPath $serverConfig -Encoding ascii
-    & $openssl req -x509 -newkey rsa:2048 -sha256 -nodes -days 2 -subj '/CN=OSIR 0.1.15 disposable test CA' -addext 'basicConstraints=critical,CA:TRUE' -addext 'keyUsage=critical,keyCertSign,cRLSign' -keyout $rootKey -out $rootCert
+    & $openssl req -x509 -newkey rsa:2048 -sha256 -nodes -days 2 -subj '/CN=OSIR 0.1.16 disposable test CA' -addext 'basicConstraints=critical,CA:TRUE' -addext 'keyUsage=critical,keyCertSign,cRLSign' -keyout $rootKey -out $rootCert
     if ($LASTEXITCODE -ne 0) { throw 'Could not generate runner CA' }
     & $openssl req -new -newkey rsa:2048 -nodes -subj '/CN=osirclaw.com' -keyout $serverKey -out $serverRequest
     if ($LASTEXITCODE -ne 0) { throw 'Could not generate runner server request' }
@@ -132,7 +134,7 @@ function Start-TestFeed {
         if ($feedProcess.HasExited) { throw 'Loopback feed failed to start' }
         try {
             $feed = Invoke-RestMethod -Uri 'https://osirclaw.com/api/v1/osir-client/updater/prod.json' -NoProxy -TimeoutSec 5
-            if ($feed.version -eq '0.1.15' -and $feed.platforms.'windows-x86_64'.signature -ceq $env:UPDATER_SIGNATURE) { return }
+            if ($feed.version -eq '0.1.16' -and $feed.platforms.'windows-x86_64'.signature -ceq $env:UPDATER_SIGNATURE) { return }
         } catch { $lastFeedError = $_.Exception.Message }
         Start-Sleep -Seconds 1
     }
@@ -169,10 +171,10 @@ try {
             $baselineLength = 16015606
             $baselineHash = 'e58a0261b809b5b4c8983a6a35794a1fa3bd50b842473265fcb1c1b57c0f597e'
         } else {
-            $baselineVersion = '0.1.14'
-            $baselineRelease = 'prod-0.1.14'
-            $baselineLength = 16162725
-            $baselineHash = '8c0efd403e28ba185e80423a9c3853e60546e05ec6da86fe57e7027de08c1eee'
+            $baselineVersion = '0.1.15'
+            $baselineRelease = 'prod-0.1.15'
+            $baselineLength = 16134398
+            $baselineHash = '3191e3fd8941fd8cde8ca1b11578b47cd8bb3198c3dc592c7b922daa66440797'
         }
         $archive = "https://osirvedio.cn-nb1.rains3.com/osir-client/releases/$baselineRelease/OSIR-Client-$baselineRelease-x86_64-pc-windows-msvc-setup.exe"
         & curl.exe --fail --max-time 420 --speed-limit 1024 --speed-time 90 --output $baseline $archive
@@ -192,7 +194,16 @@ try {
             $env:OSIR_BASELINE_PREFLIGHT = '1'
             $env:UPDATER_SIGNATURE = 'YWNjZXB0YW5jZQ=='
         }
-        Start-TestFeed
+        if ($usePublicFeed) {
+            $feed = Invoke-RestMethod -Uri 'https://osirclaw.com/api/v1/osir-client/updater/prod.json' -TimeoutSec 45
+            $platform = $feed.platforms.'windows-x86_64'
+            if ($feed.version -ne '0.1.16' -or $platform.signature -cne $env:UPDATER_SIGNATURE -or
+                $platform.url -cne 'https://osirclaw.com/api/v1/osir-client/download/prod-0.1.16/windows-x86_64/updater') {
+                throw 'Public production feed does not match candidate'
+            }
+        } else {
+            Start-TestFeed
+        }
         $old = Start-Process $exe -PassThru
         $oldPid = $old.Id
         if ($Scenario -eq 'schema31') { Check-Window recovery $baselineVersion }
@@ -208,12 +219,12 @@ try {
             Start-Sleep -Seconds 1
         }
         if (-not $next -or -not $old.HasExited) { throw 'Updater did not replace and relaunch the running application' }
-        if (-not (Select-String -LiteralPath (Join-Path $out 'feed-transfers.log') -SimpleMatch 'candidate fully sent')) {
+        if (-not $usePublicFeed -and -not (Select-String -LiteralPath (Join-Path $out 'feed-transfers.log') -SimpleMatch 'candidate fully sent')) {
             throw 'The exact signed candidate was not downloaded from the test feed'
         }
     }
     Assert-Hash $exe $env:EXECUTABLE_SHA256
-    Check-Window verify '0.1.15'
+    Check-Window verify '0.1.16'
     $next.Refresh()
     if ($next.MainWindowHandle -eq 0 -or $next.MainWindowTitle -ne 'OSIR Client') {
         throw 'The installed application did not show a native OSIR Client window'
@@ -224,13 +235,14 @@ try {
         passed = $true
         scenario = $Scenario
         fromVersion = if ($oldPid) { $baselineVersion } else { $null }
-        toVersion = '0.1.15'
+        toVersion = '0.1.16'
         oldPid = $oldPid
         newPid = $next.Id
         installerSha256 = $env:INSTALLER_SHA256
         installedExecutableSha256 = $env:EXECUTABLE_SHA256
         buildRun = $OriginalRun
         automaticRestart = [bool]$oldPid
+        publicFeed = $usePublicFeed
         sourceDatabaseBackupVerified = ($Scenario -eq 'schema31')
         realRendererAndIpc = $true
     } | ConvertTo-Json | Set-Content (Join-Path $out 'result.json') -Encoding utf8NoBOM

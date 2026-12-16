@@ -84,7 +84,7 @@ function Restore-ToolEnvironment {
 
 function Confirm-ToolLifecycle {
     try {
-        Check-Window tools '0.1.15'
+        Check-Window tools '0.1.16'
     } catch {
         Write-Host "Gemini global entry present: $(Test-Path $env:OSIR_TEST_GEMINI_GLOBAL)"
         Write-Host "Gemini private entry present: $(Test-Path $env:OSIR_TEST_GEMINI_MANAGED)"
@@ -135,6 +135,16 @@ function Confirm-ToolLifecycle {
     if ($LASTEXITCODE -ne 0 -or (($geminiReported | Out-String) -notmatch [regex]::Escape($result.gemini))) {
         throw 'Gemini failed the independent version check'
     }
+    if ($Scenario -eq 'fresh') {
+        foreach ($cliName in @('opencode','dsh')) {
+            $private = Join-Path $env:LOCALAPPDATA "OSIR/cli/$cliName-node24"
+            if ((& (Join-Path $private 'node.exe') --version) -ne 'v24.24.0') { throw "Expected private Node for $cliName" }
+            $reported = & (Join-Path $private "$cliName.cmd") --version
+            if ($LASTEXITCODE -ne 0 -or (($reported | Out-String) -notmatch [regex]::Escape($result.$cliName))) {
+                throw "Failed independent CLI check for $cliName"
+            }
+        }
+    }
     $claudeReported = & $claudeNative --version
     if ($LASTEXITCODE -ne 0 -or (($claudeReported | Out-String) -notmatch [regex]::Escape($result.claude))) {
         throw 'Claude Code failed the independent version check'
@@ -149,6 +159,6 @@ function Confirm-ToolLifecycle {
         '@exit /b 18' | Set-Content -Encoding ascii (Join-Path $shadow.FullName 'claude.cmd')
         $env:Path = "$($shadow.FullName);$env:Path"
         $script:next = Start-Process $exe -PassThru
-        Check-Window shadow '0.1.15'
+        Check-Window shadow '0.1.16'
     }
 }

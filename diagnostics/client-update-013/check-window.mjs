@@ -43,7 +43,7 @@ try{
   const scenario = process.env.OSIR_TEST_NODE_CASE;
   assert.ok(['fresh', 'old-node', 'healthy-node'].includes(scenario));
   const evidence = join(directory, 'tool-versions.json');
-  const tools = ['gemini', 'claude'];
+  const tools = scenario === 'fresh' ? ['gemini', 'opencode', 'dsh', 'claude'] : ['gemini', 'claude'];
   const versions = () => evaluate(
     `window.__TAURI_INTERNALS__.invoke('get_tool_versions', {tools: ${JSON.stringify(tools)}, checkUpdates: false})`,
     90000,
@@ -88,7 +88,7 @@ try{
   const labels = mode === 'recovery' ? ['升级应用', 'Upgrade app'] : ['更新并重启', 'Update and restart'];
   if (mode === 'recovery') {
    const recognized = await evaluate(`window.__TAURI_INTERNALS__.invoke('check_app_update_available')`);
-   assert.equal(recognized, '0.1.15');
+   assert.equal(recognized, '0.1.16');
   }
   let ready=false;
   for(let i=0;i<90;i++){
