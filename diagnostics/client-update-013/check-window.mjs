@@ -5,7 +5,7 @@ import {join} from 'node:path';
 const [port, mode, directory, expected] = process.argv.slice(2);
 assert.equal(process.env.GITHUB_ACTIONS, 'true');
 assert.equal(process.platform, 'win32');
-assert.ok(['prepare', 'update', 'recovery', 'verify', 'tools', 'shadow'].includes(mode));
+assert.ok(['prepare', 'update', 'recovery', 'verify', 'tools', 'shadow', 'codex-install','codex-recheck'].includes(mode));
 assert.match(port,/^\d+$/);
 const delay=ms=>new Promise(r=>setTimeout(r,ms));
 let socket, serial=0, pending=new Map();
@@ -39,7 +39,73 @@ try{
  assert.ok(ready, 'Expected main or database recovery screen did not render');
  const version=await evaluate(`window.__TAURI_INTERNALS__.invoke('plugin:app|version')`);assert.equal(version,expected);
  const distribution=await evaluate(`window.__TAURI_INTERNALS__.invoke('get_update_distribution')`);assert.equal(distribution.kind,'osir');assert.equal(distribution.updatesEnabled,true);
- if (mode === 'tools' || mode === 'shadow') {
+ if (mode === 'codex-install' || mode === 'codex-recheck') {
+  const invoke = (command, args, milliseconds=90000) =>
+   evaluate('window.__TAURI_INTERNALS__.invoke('+ JSON.stringify(command) +','+ JSON.stringify(args ?? {}) +')',milliseconds);
+  const inspect = () => invoke('osir_codex_install_local',{action:'inspect'});
+  const source='osir_mirror';
+  const targetVersion='26.1212.4238.0';
+  const targetBuild=targetVersion.split('.').reduce((v,n)=>v*65536+Number(n),0);
+  assert.equal(Number.isSafeInteger(targetBuild),true);
+  const evidence={source,targetVersion,targetBuild,mode};
+  if (mode==='codex-install') {
+   assert.equal((await inspect()).installedBuild,null);
+   const current = (await invoke('osir_detect_tools')).find(t=>t.id==='codex');
+   assert.equal(current?.status,'not_installed');
+   const check=await invoke('osir_codex_install_check',{source});
+   assert.equal(check.installMethod,'windows_msix');
+   assert.equal(check.source,source);
+   assert.equal(check.actualSource,source);
+   assert.equal(check.githubMirror,false);
+   assert.equal(check.installedBuild,null);
+   assert.equal(check.release.fullSize,776539121);
+   assert.equal(check.release.version,targetVersion);
+   assert.equal(check.release.build,targetBuild);
+   assert.equal(check.release.updateAvailable,true);
+   evidence.bytes=check.release.fullSize;
+   console.log('Downloading verified x64 MSIX from the OSIR object mirror');
+   const phases=new Set();
+   let done=false;
+   const install=invoke('osir_codex_install_start',{
+    source,expectedBuild:check.release.build,targetPath:check.targetPath,
+    expectedInstalledBuild:check.installedBuild,expectedSource:check.actualSource,
+   },35*60*1000).finally(()=>{done=true;});
+   const monitor=async()=>{
+    while(!done) {
+     const state=await invoke('osir_codex_install_status');
+     if(state?.phase&&!phases.has(state.phase)){
+      console.log('Observed stage:',state.phase);
+      phases.add(state.phase);
+     }
+     await delay(600);
+    }
+   };
+   const [report]=await Promise.all([install,monitor()]);
+   assert.equal(report.installed,true);
+   assert.equal(report.step,'completed');
+   assert.equal(report.build,targetBuild);
+   evidence.phases=Array.from(phases);
+  }
+  const local=await inspect();
+  assert.equal(local.installedBuild,targetBuild);
+  const start=Date.now();
+  const probes={};
+  for(const cmd of ['osir_desktop_runtime','osir_detect_tools']){
+   for(;;) {
+    const record=(await invoke(cmd)).find(t=>t.id==='codex');
+    if(record?.installed&&record.status==='installed'){
+     assert.equal(record.kind,'desktop');
+     assert.equal(record.version,targetVersion);
+     assert.ok(!record.error);
+     probes[cmd]={installed:record.installed,version:record.version,kind:record.kind,elapsedMs:Date.now()-start};
+     break;
+    }
+    if(Date.now()-start>45000)throw Error('Codex registration missing from '+cmd);
+    await delay(1500);
+   }
+  }
+  writeFileSync(join(directory,mode+'.json'),JSON.stringify({...evidence,probes,passed:true},null,2));
+ } else if (mode === 'tools' || mode === 'shadow') {
   const scenario = process.env.OSIR_TEST_NODE_CASE;
   assert.ok(['fresh', 'old-node', 'healthy-node'].includes(scenario));
   const evidence = join(directory, 'tool-versions.json');

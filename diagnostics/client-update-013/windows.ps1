@@ -1,5 +1,5 @@
 param(
-    [Parameter(Mandatory)][ValidateSet('ordinary','schema31','fresh','old-node','healthy-node')][string]$Scenario,
+    [Parameter(Mandatory)][ValidateSet('ordinary','schema31','fresh','old-node','healthy-node','codex')][string]$Scenario,
     [Parameter(Mandatory)][string]$Candidate,
     [Parameter(Mandatory)][string]$Schema,
     [Parameter(Mandatory)][string]$OriginalRun,
@@ -157,7 +157,11 @@ try {
         $key.SetValue($id, "--remote-debugging-port=$port --remote-debugging-address=127.0.0.1 --lang=zh-CN")
         $owned += $id
     }
-    if ($Scenario -in @('fresh','old-node','healthy-node')) {
+    if ($Scenario -eq 'codex') {
+        Install-App $setup
+        $next = Start-Process $exe -PassThru
+        $oldPid = $null
+    } elseif ($Scenario -in @('fresh','old-node','healthy-node')) {
         . (Join-Path $PSScriptRoot 'tools.ps1')
         Initialize-ToolEnvironment
         Install-App $setup
@@ -231,6 +235,29 @@ try {
     }
     Check-Database verify
     if ($Scenario -in @('fresh','old-node','healthy-node')) { Confirm-ToolLifecycle }
+    if ($Scenario -eq 'codex') {
+        $before = @(Get-AppxPackage -Name 'OpenAI.Codex' -ErrorAction Stop)
+        if ($before.Count -ne 0) { throw 'Preinstalled Codex is not a clean fixture' }
+        try { Check-Window codex-install '0.1.16' }
+        catch {
+            Get-WinEvent -LogName Microsoft-Windows-AppXDeploymentServer/Operational -MaxEvents 20 -ErrorAction SilentlyContinue |
+                Where-Object { $_.Level -le 3 } |
+                ForEach-Object { Write-Host "AppX deployment event $($_.Id)" ([regex]::Matches($_.Message,'0x[0-9a-fA-F]{8}') | ForEach-Object Value) }
+            throw
+        }
+        $actual = @(Get-AppxPackage -Name 'OpenAI.Codex' -ErrorAction Stop)
+        if ($actual.Count -ne 1 -or $actual[0].PackageFamilyName -cne 'OpenAI.Codex_2p2nqsd0c76g0' -or
+            $actual[0].Publisher -cne 'CN=50BDFD77-8903-4850-9FFE-6E8522F64D5B' -or
+            [string]$actual[0].Version -ne '26.1212.4238.0' -or [string]$actual[0].Status -ne 'Ok') {
+            throw 'System does not have the expected registered Codex MSIX'
+        }
+        $actual[0] | Select-Object PackageFamilyName, Version, Status, Architecture |
+            ConvertTo-Json | Set-Content (Join-Path $out 'registered.json') -Encoding utf8NoBOM
+        Stop-App
+        $next = Start-Process $exe -PassThru
+        Check-Window codex-recheck '0.1.16'
+        Check-Database verify
+    }
     @{
         passed = $true
         scenario = $Scenario

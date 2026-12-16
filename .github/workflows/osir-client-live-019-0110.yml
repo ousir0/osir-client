@@ -55,7 +55,7 @@ env:
 jobs:
   windows:
     if: ${{ !inputs.macos_only }}
-    runs-on: windows-2022
+    runs-on: ${{ matrix.scenario == 'codex' && 'windows-2025' || 'windows-2022' }}
     timeout-minutes: 70
     strategy:
       fail-fast: false
