@@ -3,9 +3,6 @@
 //! Account API calls must be made by native code with a scoped desktop session.
 //! Keep account API URL configuration separate from model gateway URLs.
 
-#[path = "anywhere_handoff_client.rs"]
-mod anywhere_handoff_client;
-
 use super::{
     models::DesktopAuthCapability,
     request_budget::{AdmissionError, AttemptGuard, RequestBudget, RequestClass},
@@ -135,6 +132,13 @@ pub(super) struct DesktopAuthorizationSupport {
 impl DesktopAuthorizationSupport {
     pub fn ready(&self) -> bool {
         self.enabled && self.protocol_version == 1
+    }
+    pub fn key_groups(&self) -> bool {
+        self.ready()
+            && self
+                .supported_scopes
+                .iter()
+                .any(|scope| scope == "keys:group")
     }
     pub fn invoices(&self) -> bool {
         self.ready()
@@ -270,6 +274,46 @@ impl AccountClient {
             RequestClass::Standard,
         )
         .await
+    }
+
+    /// The server accepts only a group change with the previously seen group.
+    /// A lost acknowledgment is reconciled with a separate GET, never a replay.
+    pub(super) async fn change_key_group(
+        &self,
+        id: i64,
+        old: Option<i64>,
+        next: i64,
+        access_token: &str,
+    ) -> Result<(), AccountError> {
+        if id <= 0
+            || old.is_some_and(|v| v <= 0)
+            || next <= 0
+            || old == Some(next)
+            || access_token.is_empty()
+        {
+            return Err(AccountError::Configuration);
+        }
+        let url = self
+            .base
+            .join(&format!("keys/{id}/group"))
+            .map_err(|_| AccountError::Configuration)?;
+        #[derive(serde::Deserialize)]
+        struct Changed {
+            id: i64,
+            group_id: i64,
+        }
+        let reply: Changed = self
+            .send_and_read(
+                self.http.put(url).bearer_auth(access_token).json(
+                    &serde_json::json!({"expected_group_id":old.unwrap_or(0),"group_id":next}),
+                ),
+                RequestClass::Standard,
+            )
+            .await?;
+        if reply.id != id || reply.group_id != next {
+            return Err(AccountError::InvalidResponse);
+        }
+        Ok(())
     }
 
     /// Explicit mutation, no generic URL or automatic retry surface.
@@ -553,6 +597,71 @@ pub(super) mod tests {
             .build()
             .unwrap();
         client
+    }
+
+    pub(in super::super) fn key_change_fixture(
+        read_back: i64,
+        lost: bool,
+    ) -> (AccountClient, std::thread::JoinHandle<()>) {
+        use std::io::{BufRead, BufReader, Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let worker = std::thread::spawn(move || {
+            for step in 0..2 {
+                let (mut socket, _) = listener.accept().unwrap();
+                socket
+                    .set_read_timeout(Some(Duration::from_secs(6)))
+                    .unwrap();
+                let mut reader = BufReader::new(&socket);
+                let mut line = String::new();
+                reader.read_line(&mut line).unwrap();
+                assert_eq!(
+                    line.trim(),
+                    if step == 0 {
+                        "PUT /api/v1/keys/11/group HTTP/1.1"
+                    } else {
+                        "GET /api/v1/keys/11 HTTP/1.1"
+                    }
+                );
+                let mut length = 0;
+                loop {
+                    line.clear();
+                    reader.read_line(&mut line).unwrap();
+                    if line.trim().is_empty() {
+                        break;
+                    }
+                    if let Some(value) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                        length = value.trim().parse::<usize>().unwrap();
+                    }
+                }
+                if step == 0 {
+                    let mut body = vec![0; length];
+                    reader.read_exact(&mut body).unwrap();
+                    assert_eq!(
+                        serde_json::from_slice::<serde_json::Value>(&body).unwrap(),
+                        serde_json::json!({"group_id":5,"expected_group_id":3})
+                    );
+                    if lost {
+                        continue;
+                    }
+                }
+                let body=if step==0 {serde_json::json!({"code":0,"data":{"id":11,"group_id":5}})}else{
+                    serde_json::json!({"code":0,"data":{"id":11,"group_id":read_back,"name":"fixture","status":"active","key":"fixture-model-value","quota":0,"quota_used":0}})
+                }.to_string();
+                write!(&mut socket,"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",body.len(),body).unwrap();
+            }
+        });
+        let client = AccountClient {
+            http: reqwest::Client::builder()
+                .no_proxy()
+                .retry(reqwest::retry::never())
+                .timeout(Duration::from_secs(4))
+                .build()
+                .unwrap(),
+            base: Url::parse(&format!("http://{address}/api/v1/")).unwrap(),
+            budget: RequestBudget::default(),
+        };
+        (client, worker)
     }
 
     // Local loopback fixture only. Trusted production URL validation is unchanged.

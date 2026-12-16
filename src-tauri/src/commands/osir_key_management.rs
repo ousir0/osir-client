@@ -139,6 +139,7 @@ fn saved_locations(
         ("opencode", KeyTool::OpenCode),
         ("gemini", KeyTool::GeminiCli),
         ("agy", KeyTool::AntigravityCli),
+        ("dsh", KeyTool::DeepseekHarness),
     ] {
         check_account(auth, expected, account)?;
         let providers = db.get_all_providers(app).map_err(|_| LOCAL_READ_FAILED)?;
@@ -309,6 +310,7 @@ mod tests {
             generation,
             profile,
             can_create_keys: true,
+            can_change_key_group: false,
             recovery: SessionRecovery::Idle,
         };
         let profile = || AccountProfile {

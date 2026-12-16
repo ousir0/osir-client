@@ -18,6 +18,7 @@ export interface AccountSession {
     | "blocked"
     | "idle";
   canCreateKeys?: boolean;
+  canChangeKeyGroup?: boolean;
   generation: number;
   profile?: AccountProfile | null;
 }

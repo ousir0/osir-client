@@ -33,6 +33,8 @@ struct OsirRestore {
     native_available: Option<bool>,
     #[serde(default)]
     restored: bool,
+    #[serde(default)]
+    cleared_model: bool,
 }
 
 fn osir_restore_path() -> PathBuf {
@@ -51,7 +53,9 @@ fn osir_restore_error() -> AppError {
 
 fn osir_restore_matches(record: &OsirRestore, config: &Value) -> bool {
     let model = config.get("model");
-    (model.is_some_and(|m| record.applied_models.contains(m)) || model == record.model.as_ref())
+    (model.is_some_and(|m| record.applied_models.contains(m))
+        || model == record.model.as_ref()
+        || (record.cleared_model && model.is_none()))
         && [
             ("provider", &record.nodes),
             ("providers", &record.native_nodes),
@@ -270,6 +274,7 @@ pub fn osir_set_connection_mode_with_sources(
                             .is_some_and(|(id, _)| managed_ids.iter().any(|saved| saved == id)),
                 ),
                 restored: false,
+                cleared_model: false,
             });
         let nodes = if key == "provider" {
             &mut record.nodes
@@ -355,6 +360,7 @@ pub fn osir_set_connection_mode_with_sources(
             providers_present: None,
             native_available: Some(true),
             restored: true,
+            cleared_model: false,
         };
         document.document.apply(&desired)?;
         document.save()?;
@@ -980,20 +986,78 @@ pub fn set_provider_with_format(
 }
 
 pub fn remove_provider(id: &str) -> Result<(), AppError> {
-    edit_config(get_opencode_config_path, |config| {
-        let removed_legacy = config
-            .get_mut("provider")
-            .and_then(Value::as_object_mut)
-            .is_some_and(|providers| providers.remove(id).is_some());
-        // A valid native declaration shadowed the legacy one; remove both so the
-        // older one cannot resurface. An invalid one never took effect: leave it.
-        if let Some(providers) = config.get_mut("providers").and_then(Value::as_object_mut) {
-            if !removed_legacy || providers.get(id).is_some_and(is_native_provider) {
-                providers.remove(id);
+    let _guard = opencode_config_lock().lock()?;
+    let path = get_opencode_config_path()?;
+    let mut document = OpenCodeDocument::load(&path)?;
+    let mut desired = document.document.value().clone();
+    let config = &mut desired;
+    let references = |model: &Value| {
+        model
+            .as_str()
+            .and_then(|m| m.split_once('/'))
+            .is_some_and(|(p, _)| p == id)
+    };
+    let mut restore = read_osir_restore()?;
+    if let Some(record) = restore.as_ref() {
+        if record.path != path || !osir_restore_matches(record, config) {
+            return Err(osir_restore_error());
+        }
+    }
+    let active = config.get("model").is_some_and(references);
+    for key in ["model", "small_model"] {
+        if config.get(key).is_some_and(references) {
+            config
+                .as_object_mut()
+                .ok_or_else(osir_restore_error)?
+                .remove(key);
+        }
+    }
+    let removed_legacy = config
+        .get_mut("provider")
+        .and_then(Value::as_object_mut)
+        .is_some_and(|providers| providers.remove(id).is_some());
+    // A valid native declaration shadowed the legacy one; remove both so the
+    // older one cannot resurface. An invalid one never took effect: leave it.
+    if let Some(providers) = config.get_mut("providers").and_then(Value::as_object_mut) {
+        if !removed_legacy || providers.get(id).is_some_and(is_native_provider) {
+            providers.remove(id);
+        }
+    }
+    // Stage a record accepting both the current and removed node before
+    // publishing the JSONC edit. Never resurrect a deleted key on restore.
+    let save_record = |record: &OsirRestore| {
+        crate::config::atomic_write_private(
+            &osir_restore_path(),
+            &serde_json::to_vec(record).map_err(|_| osir_restore_error())?,
+        )
+    };
+    if let Some(record) = restore.as_mut() {
+        for nodes in [&mut record.nodes, &mut record.native_nodes] {
+            if let Some((before, written)) = nodes.get_mut(id) {
+                if let Some(value) = before.take() {
+                    written.push(value);
+                }
             }
         }
-    })
-    .map(|_| ())
+        if record.model.as_ref().is_some_and(references) {
+            if let Some(value) = record.model.take() {
+                record.applied_models.push(value);
+            }
+            record.native_available = Some(false);
+        }
+        record.cleared_model |= active;
+        save_record(record)?;
+    }
+    if document.document.apply(&desired)? {
+        document.save()?;
+    }
+    if let Some(record) = restore.as_mut() {
+        record.nodes.remove(id);
+        record.native_nodes.remove(id);
+        record.applied_models.retain(|model| !references(model));
+        save_record(record)?;
+    }
+    Ok(())
 }
 
 /// Top-level `model` (`"<provider>/<model>"`): the model OpenCode starts with.
@@ -1115,6 +1179,32 @@ fn remove_plugins(config: &mut Value, prefixes: &[&str]) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[serial_test::serial]
+    fn confirmed_removal_clears_only_selected_opencode_defaults_and_retains_restore() {
+        let temp = tempfile::tempdir().unwrap();
+        let _guard = TestHomeGuard::set(temp.path());
+        let original = json!({"model":"native/a","small_model":"removed/b","provider":{"native":{"npm":"@ai-sdk/anthropic"}},"mcp":{"keep":{"type":"local"}}});
+        write_config(temp.path(), &original.to_string());
+        let provider = crate::provider::Provider::with_id(
+            "removed".into(),
+            "Remove".into(),
+            json!({"npm":"@ai-sdk/openai-compatible","models":{"a":{},"b":{}}}),
+            None,
+        );
+        osir_set_connection_mode(Some(&provider)).unwrap();
+        remove_provider("removed").unwrap();
+        let config = read_opencode_config().unwrap();
+        assert!(config.get("model").is_none());
+        assert!(config.get("small_model").is_none());
+        assert_eq!(config["mcp"], original["mcp"]);
+        assert!(osir_connection_mode().unwrap().can_restore_native);
+        osir_set_connection_mode(None).unwrap();
+        let restored = read_opencode_config().unwrap();
+        assert_eq!(restored["model"], "native/a");
+        assert_eq!(restored["provider"], original["provider"]);
+    }
 
     #[test]
     #[serial_test::serial]
@@ -1464,6 +1554,9 @@ mod tests {
         );
 
         remove_provider("shared").unwrap();
+        // Removing this provider also invalidates its default model. All
+        // unrelated declarations must still match byte-for-byte as values.
+        expected.as_object_mut().unwrap().remove("model");
         expected["providers"]
             .as_object_mut()
             .unwrap()

@@ -3,8 +3,24 @@ use std::sync::PoisonError;
 
 use thiserror::Error;
 
+/// Fixed, non-sensitive reasons that may be shown by a tool, even when the
+/// underlying store or the account API returned sensitive details.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Error)]
+pub enum OsirCredentialIssue {
+    #[error("暂时无法读取本机密钥，请稍后重试。")]
+    Temporary,
+    #[error("请在 OSIR 客户端打开此供应商，点击“恢复连接凭据”并完成系统确认。")]
+    ConfirmAccess,
+    #[error("本机没有此连接的密钥，请在 OSIR 客户端重新选择密钥。")]
+    Missing,
+    #[error("密钥与当前配置不匹配，请在 OSIR 客户端刷新后检查密钥和分组。")]
+    Changed,
+}
+
 #[derive(Debug, Error)]
 pub enum AppError {
+    #[error(transparent)]
+    OsirCredential(#[from] OsirCredentialIssue),
     #[error("配置错误: {0}")]
     Config(String),
     #[error("无效输入: {0}")]

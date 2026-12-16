@@ -69,11 +69,16 @@ pub(crate) struct CodexToolSpec {
 #[derive(Debug, Clone, Default)]
 pub(crate) struct CodexToolContext {
     chat_tools: Vec<Value>,
-    seen_chat_names: HashSet<String>,
     chat_name_to_spec: HashMap<String, CodexToolSpec>,
-    namespace_name_to_chat_name: HashMap<(String, String), String>,
+    identity_to_chat_name: HashMap<(Option<String>, String), String>,
     /// 这个请求是 Codex 远程压缩（input 里有 `compaction_trigger`），见 `codex_compaction`。
     compaction_request: bool,
+}
+
+#[derive(Default)]
+struct CodexToolDeclarations {
+    entries: Vec<(String, CodexToolSpec, Value)>,
+    identities: HashSet<(Option<String>, String)>,
 }
 
 impl CodexToolContext {
@@ -99,30 +104,25 @@ impl CodexToolContext {
         name: &str,
         namespace: Option<&str>,
     ) -> String {
-        if let Some(namespace) = namespace.filter(|value| !value.is_empty()) {
-            if let Some(chat_name) = self
-                .namespace_name_to_chat_name
-                .get(&(namespace.to_string(), name.to_string()))
-            {
-                return chat_name.clone();
-            }
-            return flatten_namespace_tool_name(namespace, name);
-        }
-
-        name.to_string()
+        let namespace = namespace.map(str::trim).filter(|value| !value.is_empty());
+        self.identity_to_chat_name
+            .get(&(namespace.map(str::to_owned), name.trim().to_owned()))
+            .cloned()
+            .unwrap_or_else(|| match namespace {
+                Some(namespace) => flatten_namespace_tool_name(namespace, name),
+                None => name.to_owned(),
+            })
     }
+}
 
+impl CodexToolDeclarations {
     fn add_chat_tool(&mut self, chat_name: String, spec: CodexToolSpec, chat_tool: Value) {
-        if chat_name.trim().is_empty() || self.seen_chat_names.contains(&chat_name) {
-            return;
+        if self
+            .identities
+            .insert((spec.namespace.clone(), spec.name.clone()))
+        {
+            self.entries.push((chat_name, spec, chat_tool));
         }
-        self.seen_chat_names.insert(chat_name.clone());
-        if let Some(namespace) = spec.namespace.as_ref() {
-            self.namespace_name_to_chat_name
-                .insert((namespace.clone(), spec.name.clone()), chat_name.clone());
-        }
-        self.chat_name_to_spec.insert(chat_name, spec);
-        self.chat_tools.push(chat_tool);
     }
 
     fn add_function_tool(&mut self, tool: &Value, namespace: Option<&str>) {
@@ -209,7 +209,12 @@ impl CodexToolContext {
     }
 
     fn add_namespace_tool(&mut self, namespace_tool: &Value) {
-        let Some(namespace) = namespace_tool.get("name").and_then(|v| v.as_str()) else {
+        let Some(namespace) = namespace_tool
+            .get("name")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+        else {
             return;
         };
         let Some(children) = namespace_tool
@@ -245,23 +250,71 @@ impl CodexToolContext {
             _ => {}
         }
     }
+
+    fn into_context(self, compaction_request: bool) -> CodexToolContext {
+        let mut counts = HashMap::<String, usize>::new();
+        for (preferred, _, _) in &self.entries {
+            *counts.entry(preferred.clone()).or_default() += 1;
+        }
+        // Reserve preferred names up front, including tools loaded later in the request.
+        let mut reserved: HashSet<String> = counts.keys().cloned().collect();
+        let mut context = CodexToolContext {
+            compaction_request,
+            ..Default::default()
+        };
+        for (preferred, spec, mut tool) in self.entries {
+            let valid = preferred.len() <= CHAT_TOOL_NAME_MAX_LEN
+                && preferred.chars().all(is_chat_tool_name_char);
+            let name = if valid && (spec.namespace.is_none() || counts[&preferred] == 1) {
+                preferred
+            } else {
+                let identity = canonical_json_string(&json!([spec.namespace, spec.name]));
+                let hash = short_sha256_hex(identity.as_bytes());
+                (0..)
+                    .map(|attempt| {
+                        let suffix = if attempt == 0 {
+                            format!("__{hash}")
+                        } else {
+                            format!("__{hash}_{attempt}")
+                        };
+                        let prefix = preferred
+                            .chars()
+                            .take(CHAT_TOOL_NAME_MAX_LEN - suffix.len())
+                            .map(|ch| if is_chat_tool_name_char(ch) { ch } else { '_' })
+                            .collect::<String>();
+                        format!("{prefix}{suffix}")
+                    })
+                    .find(|candidate| reserved.insert(candidate.clone()))
+                    .expect("finite set of tool names")
+            };
+            tool["function"]["name"] = json!(name);
+            context
+                .identity_to_chat_name
+                .insert((spec.namespace.clone(), spec.name.clone()), name.clone());
+            context.chat_name_to_spec.insert(name, spec);
+            context.chat_tools.push(tool);
+        }
+        context
+    }
+}
+
+fn is_chat_tool_name_char(ch: char) -> bool {
+    ch.is_ascii_alphanumeric() || matches!(ch, '_' | '-')
 }
 
 pub(crate) fn build_codex_tool_context_from_request(body: &Value) -> CodexToolContext {
-    let mut context = CodexToolContext::default();
+    let mut declarations = CodexToolDeclarations::default();
 
     if let Some(tools) = body.get("tools").and_then(|v| v.as_array()) {
         for tool in tools {
-            context.add_response_tool(tool);
+            declarations.add_response_tool(tool);
         }
     }
 
     if let Some(input) = body.get("input") {
-        collect_input_declared_tools(input, &mut context);
+        collect_input_declared_tools(input, &mut declarations);
     }
-    context.compaction_request = codex_compaction::is_compaction_request(body);
-
-    context
+    declarations.into_context(codex_compaction::is_compaction_request(body))
 }
 
 /// Convert an OpenAI Responses request into an OpenAI Chat Completions request.
@@ -837,7 +890,7 @@ fn append_responses_item_as_chat_message(
         }
         Some("custom_tool_call") => {
             append_unique_pending_reasoning(pending_reasoning, responses_item_reasoning_text(item));
-            let mut tool_call = responses_custom_tool_call_to_chat_tool_call(item);
+            let mut tool_call = responses_custom_tool_call_to_chat_tool_call(item, tool_context);
             copy_tool_call_extra_content(&mut tool_call, item);
             register_known_tool_call_id(known_tool_call_ids, &tool_call);
             pending_tool_calls.push(tool_call);
@@ -1678,11 +1731,11 @@ fn responses_input_file_to_chat_file(part: &Value) -> Option<Value> {
 /// private-extension carrier). The xAI Responses passthrough already promotes
 /// the same carriers (`promote_additional_tools`); the Chat and Anthropic
 /// converters go through this registry so they keep the carried tools too.
-fn collect_input_declared_tools(value: &Value, context: &mut CodexToolContext) {
+fn collect_input_declared_tools(value: &Value, declarations: &mut CodexToolDeclarations) {
     match value {
         Value::Array(items) => {
             for item in items {
-                collect_input_declared_tools(item, context);
+                collect_input_declared_tools(item, declarations);
             }
         }
         Value::Object(obj) => {
@@ -1692,12 +1745,12 @@ fn collect_input_declared_tools(value: &Value, context: &mut CodexToolContext) {
             ) {
                 if let Some(tools) = obj.get("tools").and_then(|v| v.as_array()) {
                     for tool in tools {
-                        context.add_response_tool(tool);
+                        declarations.add_response_tool(tool);
                     }
                 }
             }
             for value in obj.values() {
-                collect_input_declared_tools(value, context);
+                collect_input_declared_tools(value, declarations);
             }
         }
         _ => {}
@@ -1843,7 +1896,10 @@ fn responses_function_call_to_chat_tool_call(
     })
 }
 
-fn responses_custom_tool_call_to_chat_tool_call(item: &Value) -> Value {
+fn responses_custom_tool_call_to_chat_tool_call(
+    item: &Value,
+    tool_context: &CodexToolContext,
+) -> Value {
     let call_id = item
         .get("call_id")
         .or_else(|| item.get("id"))
@@ -1856,7 +1912,7 @@ fn responses_custom_tool_call_to_chat_tool_call(item: &Value) -> Value {
         "id": call_id,
         "type": "function",
         "function": {
-            "name": name,
+            "name": tool_context.chat_name_for_response_function(name, None),
             "arguments": canonical_json_string(&json!({ CUSTOM_TOOL_INPUT_FIELD: input }))
         }
     })
@@ -1909,7 +1965,7 @@ fn responses_tool_choice_to_chat(tool_choice: &Value, tool_context: &CodexToolCo
             json!({
                 "type": "function",
                 "function": {
-                    "name": name
+                    "name": tool_context.chat_name_for_response_function(name, None)
                 }
             })
         }
@@ -2088,7 +2144,7 @@ fn chat_message_to_response_output_item(message: &Value, response_id: &str) -> O
     }
 
     Some(json!({
-        "id": format!("{response_id}_msg"),
+        "id": response_message_item_id(response_id),
         "type": "message",
         "status": "completed",
         "role": "assistant",
@@ -2433,6 +2489,19 @@ pub(crate) fn response_id_from_chat_id(id: Option<&str>) -> String {
     } else {
         format!("resp_{id}")
     }
+}
+
+// Codex replays persisted message IDs when switching to a native Responses provider.
+pub(crate) fn response_message_item_id(response_id: &str) -> String {
+    let suffix = response_id.strip_prefix("resp_").unwrap_or(response_id);
+    format!("msg_{suffix}")
+}
+
+pub(crate) fn response_message_item_id_indexed(
+    response_id: &str,
+    output_index: impl std::fmt::Display,
+) -> String {
+    format!("{}_{output_index}", response_message_item_id(response_id))
 }
 
 pub(crate) fn response_status_from_finish_reason(finish_reason: Option<&str>) -> &'static str {
@@ -3569,6 +3638,94 @@ mod tests {
             .as_str()
             .unwrap()
             .contains("mcp__codex_apps__gmail"));
+    }
+
+    #[test]
+    fn colliding_tool_names_round_trip_with_stable_aliases() {
+        let top = json!({"type": "function", "name": "a__b__c"});
+        let first = json!({
+            "type": "namespace", "name": "a__b",
+            "tools": [{"type": "function", "name": "c"}]
+        });
+        let second = json!({
+            "type": "namespace", "name": "a",
+            "tools": [{"type": "function", "name": "b__c"}]
+        });
+        let mut aliases = Vec::new();
+        for tools in [
+            vec![top.clone(), first.clone()],
+            vec![first.clone(), top.clone()],
+        ] {
+            let request = json!({
+                "model": "gpt-5.4",
+                "tools": tools,
+                "tool_choice": {"type": "function", "namespace": "a", "name": "b__c"},
+                "input": [
+                    {"type": "additional_tools", "tools": [first, second]},
+                    {"role": "user", "content": "Use the tools."},
+                    {"type": "function_call", "call_id": "call_1", "namespace": "a", "name": "b__c", "arguments": "{}"},
+                    {"type": "function_call_output", "call_id": "call_1", "output": "done"}
+                ]
+            });
+            let context = build_codex_tool_context_from_request(&request);
+            assert_eq!(context.chat_tools().len(), 3);
+            let top_name = context.chat_name_for_response_function("a__b__c", None);
+            let first_name = context.chat_name_for_response_function("c", Some("a__b"));
+            let second_name = context.chat_name_for_response_function("b__c", Some("a"));
+            assert_eq!(top_name, "a__b__c");
+            assert_ne!(first_name, top_name);
+            assert_ne!(second_name, top_name);
+            assert_ne!(first_name, second_name);
+            let chat = responses_to_chat_completions(request).unwrap();
+            assert_eq!(chat["tool_choice"]["function"]["name"], second_name);
+            assert_eq!(
+                chat["messages"][1]["tool_calls"][0]["function"]["name"],
+                second_name
+            );
+            let result = response_tool_call_item_from_chat_name(
+                "fc_call_2",
+                "completed",
+                "call_2",
+                &second_name,
+                "{}",
+                None,
+                &context,
+            );
+            assert_eq!(result["namespace"], "a");
+            assert_eq!(result["name"], "b__c");
+            aliases.push((first_name, second_name));
+        }
+        assert_eq!(aliases[0], aliases[1]);
+    }
+
+    #[test]
+    fn long_custom_tool_alias_matches_anthropic_choice_and_history() {
+        let name = format!("custom_{}", "a".repeat(64));
+        let request = json!({
+            "model": "claude",
+            "tools": [{"type": "custom", "name": name}],
+            "tool_choice": {"type": "custom", "name": name},
+            "input": [
+                {"role": "user", "content": "Use the tool."},
+                {"type": "custom_tool_call", "call_id": "call_1", "name": name, "input": "text"},
+                {"type": "custom_tool_call_output", "call_id": "call_1", "output": "done"}
+            ]
+        });
+        let chat = responses_to_chat_completions(request.clone()).unwrap();
+        let alias = chat["tools"][0]["function"]["name"].as_str().unwrap();
+        assert_ne!(alias, name);
+        assert!(alias.len() <= CHAT_TOOL_NAME_MAX_LEN);
+        assert_eq!(chat["tool_choice"]["function"]["name"], alias);
+        assert_eq!(
+            chat["messages"][1]["tool_calls"][0]["function"]["name"],
+            alias
+        );
+        let anthropic =
+            super::super::transform_codex_anthropic::responses_request_to_anthropic(request, 4096)
+                .unwrap();
+        assert_eq!(anthropic["tools"][0]["name"], alias);
+        assert_eq!(anthropic["tool_choice"]["name"], alias);
+        assert_eq!(anthropic["messages"][1]["content"][0]["name"], alias);
     }
 
     #[test]
@@ -5833,6 +5990,7 @@ mod tests {
             "I should check the weather before answering."
         );
         assert_eq!(result["output"][1]["type"], "message");
+        assert_eq!(result["output"][1]["id"], "msg_chatcmpl_1");
         assert_eq!(result["output"][1]["content"][0]["text"], "Let me check.");
         assert_eq!(result["output"][2]["type"], "function_call");
         assert_eq!(result["output"][2]["call_id"], "call_1");

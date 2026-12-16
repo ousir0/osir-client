@@ -134,8 +134,16 @@ export const providersApi = {
     });
   },
 
-  async delete(id: string, appId: AppId): Promise<boolean> {
-    return await invoke("delete_provider", { id, app: appId });
+  async delete(
+    id: string,
+    appId: AppId,
+    confirmInUse = false,
+  ): Promise<boolean> {
+    return await invoke("delete_provider", {
+      id,
+      app: appId,
+      ...(confirmInUse ? { confirmInUse } : {}),
+    });
   },
 
   /** Kimi「添加」：写进 config.toml 但不改默认模型（「切换」才改） */

@@ -60,6 +60,10 @@ type ToolUpdatesContextValue = {
 };
 const ToolUpdatesContext = createContext<ToolUpdatesContextValue | null>(null);
 
+export function useSetupUpdates() {
+  return useContext(ToolUpdatesContext);
+}
+
 function cliName(installation: LocalToolInstallation): ToolName | null {
   if (
     !installation.installed ||

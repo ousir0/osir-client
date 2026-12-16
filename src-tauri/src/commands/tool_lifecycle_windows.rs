@@ -4,7 +4,16 @@ use std::{io::Read, process::Command};
 use tool_lifecycle_support::{self as lifecycle, Failure};
 
 const NODE_VERSION: &str = "24.24.0";
-const GEMINI_MODULE: &str = "@google/gemini-cli";
+// One private prefix per tool. Repairing a missing or incompatible Node must
+// not modify the global environment or another tool's known-good runtime.
+fn managed_module(tool: &str) -> Option<&'static str> {
+    match tool {
+        "gemini" => Some("@google/gemini-cli"),
+        "opencode" => Some("opencode-ai"),
+        "dsh" => Some("@deepseek-ai/dsh"),
+        _ => None,
+    }
+}
 
 fn system_program(relative: &str) -> PathBuf {
     PathBuf::from(std::env::var_os("SystemRoot").unwrap_or_else(|| r"C:\Windows".into()))
@@ -12,12 +21,13 @@ fn system_program(relative: &str) -> PathBuf {
         .join(relative)
 }
 
-fn gemini_prefix() -> Option<PathBuf> {
+fn tool_prefix(tool: &str) -> Option<PathBuf> {
+    managed_module(tool)?;
     Some(
         dirs::data_local_dir()?
             .join("OSIR")
             .join("cli")
-            .join("gemini-node24"),
+            .join(format!("{tool}-node24")),
     )
 }
 
@@ -50,18 +60,18 @@ pub(super) fn append_search_paths(tool: &str, paths: &mut IndexSet<PathBuf>) {
 pub(super) fn preferred_entry(tool: &str) -> Option<PathBuf> {
     let entry = match tool {
         "claude" if claude_selection()?.is_file() => claude_entry()?,
-        "gemini" => {
-            let prefix = gemini_prefix()?;
+        "gemini" | "opencode" | "dsh" => {
+            let prefix = tool_prefix(tool)?;
             if !prefix.join("node.exe").is_file()
                 || !prefix
                     .join("node_modules")
-                    .join(GEMINI_MODULE)
+                    .join(managed_module(tool)?)
                     .join("package.json")
                     .is_file()
             {
                 return None;
             }
-            prefix.join("gemini.cmd")
+            prefix.join(format!("{tool}.cmd"))
         }
         _ => return None,
     };
@@ -69,7 +79,7 @@ pub(super) fn preferred_entry(tool: &str) -> Option<PathBuf> {
 }
 
 pub(super) fn supports_repair(tool: &str) -> bool {
-    matches!(tool, "claude" | "gemini") && wsl_distro_for_tool(tool).is_none()
+    (tool == "claude" || managed_module(tool).is_some()) && wsl_distro_for_tool(tool).is_none()
 }
 
 pub(super) fn run(
@@ -84,12 +94,14 @@ pub(super) fn run(
     match (tool, action) {
         ("claude", ToolLifecycleAction::Install) => Some(install_claude(label)),
         ("claude", ToolLifecycleAction::Update) if node_repair => Some(install_claude(label)),
-        ("gemini", ToolLifecycleAction::Install | ToolLifecycleAction::Update)
-            if node_repair
-                || preferred_entry("gemini").is_some()
-                || (matches!(action, ToolLifecycleAction::Install) && !global_npm_available()) =>
+        (
+            "gemini" | "opencode" | "dsh",
+            ToolLifecycleAction::Install | ToolLifecycleAction::Update,
+        ) if node_repair
+            || preferred_entry(tool).is_some()
+            || (matches!(action, ToolLifecycleAction::Install) && !global_npm_available()) =>
         {
-            Some(install_gemini(label))
+            Some(install_managed_cli(tool, label))
         }
         _ => None,
     }
@@ -171,7 +183,7 @@ fn global_npm_available() -> bool {
     })
 }
 
-fn gemini_runtime_usable(prefix: &Path) -> bool {
+fn managed_runtime_usable(prefix: &Path) -> bool {
     let node = prefix.join("node.exe");
     let npm = npm_entry(prefix);
     if !node.is_file() || !npm.is_file() {
@@ -201,10 +213,10 @@ fn gemini_runtime_usable(prefix: &Path) -> bool {
         .is_ok_and(|output| output.status.success())
 }
 
-fn install_gemini(label: &str) -> Result<(), String> {
-    let prefix = gemini_prefix().ok_or_else(|| Failure::Permission.message())?;
-    if gemini_runtime_usable(&prefix) {
-        return install_gemini_package(&prefix, label);
+fn install_managed_cli(tool: &str, label: &str) -> Result<(), String> {
+    let prefix = tool_prefix(tool).ok_or_else(|| Failure::Permission.message())?;
+    if managed_runtime_usable(&prefix) {
+        return install_managed_package(tool, &prefix, label);
     }
     let parent = prefix
         .parent()
@@ -218,7 +230,7 @@ fn install_gemini(label: &str) -> Result<(), String> {
         .tempdir_in(parent)
         .map_err(io_message)?;
     let staged_prefix = unpack_node(stage.path())?;
-    install_gemini_package(&staged_prefix, label)?;
+    install_managed_package(tool, &staged_prefix, label)?;
     if prefix.exists() {
         let previous = stage.path().join("previous");
         std::fs::rename(&prefix, &previous).map_err(io_message)?;
@@ -279,7 +291,7 @@ fn unpack_node(stage: &Path) -> Result<PathBuf, String> {
             &url,
         ])
         .creation_flags(CREATE_NO_WINDOW);
-    lifecycle::run_lifecycle(&mut download, "gemini_node_download")?;
+    lifecycle::run_lifecycle(&mut download, "cli_node_download")?;
     let mut zip_file = std::fs::File::open(&archive).map_err(io_message)?;
     let mut digest = Sha256::new();
     let mut buffer = [0; 64 * 1024];
@@ -303,7 +315,8 @@ fn unpack_node(stage: &Path) -> Result<PathBuf, String> {
     Ok(stage.join(distribution))
 }
 
-fn install_gemini_package(prefix: &Path, label: &str) -> Result<(), String> {
+fn install_managed_package(tool: &str, prefix: &Path, label: &str) -> Result<(), String> {
+    let module = managed_module(tool).ok_or_else(|| Failure::Failed.message())?;
     let mut command = Command::new(prefix.join("node.exe"));
     command
         .arg(npm_entry(prefix))
@@ -311,14 +324,14 @@ fn install_gemini_package(prefix: &Path, label: &str) -> Result<(), String> {
         .args(["install", "--global", "--prefix"])
         .arg(prefix)
         .args(["--engine-strict", "--no-audit", "--no-fund"])
-        .arg(format!("{GEMINI_MODULE}@latest"))
+        .arg(format!("{module}@latest"))
         .env(
             "PATH",
             format!("{};{}", prefix.display(), effective_path_string()),
         )
         .creation_flags(CREATE_NO_WINDOW);
     lifecycle::run_lifecycle(&mut command, label)?;
-    verify_tool(&prefix.join("gemini.cmd"))
+    verify_tool(&prefix.join(format!("{tool}.cmd")))
 }
 
 #[cfg(test)]
@@ -326,14 +339,30 @@ mod tests {
     use super::*;
 
     #[test]
+    fn managed_node_is_limited_to_approved_packages_with_distinct_paths() {
+        for (tool, package) in [
+            ("gemini", "@google/gemini-cli"),
+            ("opencode", "opencode-ai"),
+            ("dsh", "@deepseek-ai/dsh"),
+        ] {
+            assert_eq!(managed_module(tool), Some(package));
+            assert_eq!(managed_module(tool), super::super::npm_package_for(tool));
+            assert!(tool_prefix(tool)
+                .unwrap()
+                .ends_with(format!("{tool}-node24")));
+        }
+        assert!(tool_prefix("../cli").is_none());
+        assert!(tool_prefix("claude").is_none());
+    }
+    #[test]
     fn corrupt_local_node_is_not_reused() {
         let directory = tempfile::tempdir().unwrap();
         let prefix = directory.path().join("修复 Node");
         let npm = npm_entry(&prefix);
         std::fs::create_dir_all(npm.parent().unwrap()).unwrap();
         std::fs::write(&npm, "").unwrap();
-        assert!(!gemini_runtime_usable(&prefix));
+        assert!(!managed_runtime_usable(&prefix));
         std::fs::write(prefix.join("node.exe"), "incomplete download").unwrap();
-        assert!(!gemini_runtime_usable(&prefix));
+        assert!(!managed_runtime_usable(&prefix));
     }
 }

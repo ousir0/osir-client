@@ -88,6 +88,23 @@ pub struct VerifiedFile {
     size: u64,
 }
 impl VerifiedFile {
+    /// Optional offline repetition of real, signed object verification in
+    /// explicit acceptance tests. Always re-check the complete package.
+    #[cfg(test)]
+    pub(super) fn verify_acceptance_file(
+        path: &Path,
+        plan: &ReleasePlan,
+        parent: &Path,
+    ) -> Result<Self> {
+        let file = File::open(path).map_err(|_| DownloadError::Io)?;
+        verify_file(&file, plan)?;
+        Ok(Self {
+            file,
+            _directory: private_directory(parent)?,
+            build: plan.metadata().build,
+            size: plan.metadata().full_size,
+        })
+    }
     pub fn file(&self) -> &File {
         &self.file
     }
@@ -100,9 +117,8 @@ impl VerifiedFile {
 }
 struct Cached {
     source: Source,
-    resolved_source: Source,
     arch: Architecture,
-    xml: String,
+    plan: ReleasePlan,
     at: Instant,
 }
 #[derive(Default)]
@@ -117,6 +133,11 @@ pub struct ReleaseTransport {
     feeds: Arc<Mutex<FeedState>>,
     downloads: Arc<Semaphore>,
 }
+// Allow a slow, progressing transfer. Read inactivity, cancellation and
+// the request budget still bound stalled or repeatedly interrupted downloads.
+fn transfer_timeout(size: u64) -> Duration {
+    Duration::from_secs((size.div_ceil(256 * 1024) + 180).clamp(600, 7200))
+}
 fn client_builder(https_only: bool) -> reqwest::ClientBuilder {
     Client::builder()
         .https_only(https_only)
@@ -127,8 +148,8 @@ fn client_builder(https_only: bool) -> reqwest::ClientBuilder {
         .no_deflate()
         .no_zstd()
         .connect_timeout(Duration::from_secs(10))
-        .read_timeout(Duration::from_secs(30))
-        .timeout(Duration::from_secs(600))
+        .read_timeout(Duration::from_secs(90))
+        .timeout(Duration::from_secs(7200))
 }
 fn client(https_only: bool, proxy_url: Option<&str>) -> Result<Client> {
     let mut builder = client_builder(https_only);
@@ -154,7 +175,7 @@ async fn fetch_feed(
     source: Source,
     arch: Architecture,
     current_build: u64,
-) -> Result<(String, ReleasePlan)> {
+) -> Result<ReleasePlan> {
     let url = release::appcast_url(source, arch);
     let response = http
         .get(url)
@@ -166,23 +187,54 @@ async fn fetch_feed(
         .map_err(|_| DownloadError::Policy)?;
     let bytes = read_feed(response).await?;
     let xml = String::from_utf8(bytes).map_err(|_| DownloadError::Feed)?;
-    let plan = release::parse_release(source, arch, url, &xml, current_build)
-        .map_err(|_| DownloadError::Feed)?;
-    Ok((xml, plan))
+    release::parse_release(source, arch, url, &xml, current_build).map_err(|_| DownloadError::Feed)
 }
 fn choose_automatic(
-    mirror: Result<(String, ReleasePlan)>,
-    official: Result<(String, ReleasePlan)>,
-) -> Result<(Source, String, ReleasePlan)> {
-    let (source, (xml, plan)) = match (mirror, official) {
-        (Ok(mirror), Ok(official)) if official.1.metadata().build > mirror.1.metadata().build => {
-            (Source::Official, official)
+    mirror: Result<ReleasePlan>,
+    official: Result<ReleasePlan>,
+) -> Result<ReleasePlan> {
+    match (mirror, official) {
+        (Ok(m), Ok(o)) if o.metadata().build > m.metadata().build => Ok(o),
+        (Ok(m), _) => Ok(m),
+        (Err(_), Ok(o)) => Ok(o),
+        (Err(error), Err(_)) => Err(error),
+    }
+}
+async fn fetch_mirror(
+    http: &Client,
+    arch: Architecture,
+    current_build: u64,
+) -> Result<ReleasePlan> {
+    let object = release::object_release(arch, current_build);
+    let pinned = async {
+        let response = http
+            .head(object.download_url())
+            .header(header::ACCEPT_ENCODING, "identity")
+            .timeout(Duration::from_secs(8))
+            .send()
+            .await
+            .map_err(artifact_request_error)?;
+        if response.status() != reqwest::StatusCode::OK
+            || response.url().as_str() != object.download_url()
+            || response
+                .headers()
+                .get(header::CONTENT_LENGTH)
+                .and_then(|v| v.to_str().ok())
+                .and_then(|v| v.parse::<u64>().ok())
+                != Some(object.metadata().full_size)
+        {
+            return Err(DownloadError::Http);
         }
-        (Ok(mirror), _) => (Source::OsirMirror, mirror),
-        (Err(_), Ok(official)) => (Source::Official, official),
-        (Err(error), Err(_)) => return Err(error),
+        Ok(object)
     };
-    Ok((source, xml, plan))
+    let (pinned, live) = tokio::join!(
+        pinned,
+        tokio::time::timeout(
+            Duration::from_secs(8),
+            fetch_feed(http, Source::OsirMirror, arch, current_build)
+        )
+    );
+    choose_automatic(pinned, live.unwrap_or(Err(DownloadError::Timeout)))
 }
 impl ReleaseTransport {
     pub fn new() -> Result<Self> {
@@ -206,14 +258,7 @@ impl ReleaseTransport {
                 && c.arch == arch
                 && now.duration_since(c.at) < Duration::from_secs(60)
         }) {
-            return release::parse_release(
-                c.resolved_source,
-                arch,
-                release::appcast_url(c.resolved_source, arch),
-                &c.xml,
-                current_build,
-            )
-            .map_err(|_| DownloadError::Feed);
+            return Ok(c.plan.for_target(current_build));
         }
         if state
             .last
@@ -236,13 +281,13 @@ impl ReleaseTransport {
                 true,
                 crate::proxy::http_client::get_current_proxy_url().as_deref(),
             )?;
-            let (resolved_source, xml, plan) = if source == Source::Auto {
+            let plan = if source == Source::Auto {
                 // Match Manager's automatic source: prefer the newer reachable
                 // release. A short official probe keeps offline regions usable.
                 let (mirror, official) = tokio::join!(
                     tokio::time::timeout(
                         Duration::from_secs(10),
-                        fetch_feed(&http, Source::OsirMirror, arch, current_build)
+                        fetch_mirror(&http, arch, current_build)
                     ),
                     tokio::time::timeout(
                         Duration::from_secs(8),
@@ -253,18 +298,18 @@ impl ReleaseTransport {
                     mirror.unwrap_or(Err(DownloadError::Timeout)),
                     official.unwrap_or(Err(DownloadError::Timeout)),
                 )?
+            } else if source == Source::OsirMirror {
+                fetch_mirror(&http, arch, current_build).await?
             } else {
-                let (xml, plan) = fetch_feed(&http, source, arch, current_build).await?;
-                (source, xml, plan)
+                fetch_feed(&http, source, arch, current_build).await?
             };
             state
                 .entries
                 .retain(|c| c.source != source || c.arch != arch);
             state.entries.push(Cached {
                 source,
-                resolved_source,
                 arch,
-                xml,
+                plan: plan.clone(),
                 at: Instant::now(),
             });
             Ok(plan)
@@ -297,6 +342,7 @@ impl ReleaseTransport {
             return Err(DownloadError::Policy);
         }
         let directory = private_directory(parent)?;
+        let timeout = transfer_timeout(plan.metadata().full_size);
         let operation = async {
             // Fix the HTTP client and proxy choice for the whole operation.
             // Every retry still starts from this same authenticated release plan.
@@ -333,7 +379,7 @@ impl ReleaseTransport {
             .await
             .map_err(|_| DownloadError::Io)?
         };
-        tokio::select! { biased; _ = cancel.cancelled() => Err(DownloadError::Cancelled), r = tokio::time::timeout(Duration::from_secs(600),operation) => r.map_err(|_| DownloadError::Timeout)? }
+        tokio::select! { biased; _ = cancel.cancelled() => Err(DownloadError::Cancelled), r = tokio::time::timeout(timeout,operation) => r.map_err(|_| DownloadError::Timeout)? }
     }
     async fn artifact_response(
         &self,

@@ -14,12 +14,6 @@ use std::{
     path::{Path, PathBuf},
 };
 
-mod osir_bridge;
-#[cfg(target_os = "macos")]
-pub(crate) use osir_bridge::{
-    desktop_bridge_ready, desktop_cli, enabled as osir_bridge_enabled, prepare_desktop_bridge,
-};
-
 pub(crate) fn data_dir() -> PathBuf {
     if crate::distribution::is_isolated() {
         return get_home_dir().join(".dsh");
@@ -2911,10 +2905,29 @@ pub(crate) fn current_selection() -> Result<Option<(String, String)>, AppError> 
     Ok(Some((id, model)))
 }
 
+fn clear_deleted_selection(selection: &mut Yaml) -> Result<bool, AppError> {
+    let map = selection
+        .as_mapping_mut()
+        .ok_or_else(|| AppError::Config("默认模型设置无效".into()))?;
+    for field in ["provider", "model", "reasoningEffort"] {
+        map.remove(Yaml::from(field));
+    }
+    Ok(map.is_empty())
+}
+
 pub(crate) fn remove_saved(
     db: &crate::database::Database,
     id: &str,
     delete: bool,
+) -> Result<(), AppError> {
+    remove_saved_with_confirmation(db, id, delete, false)
+}
+
+pub(crate) fn remove_saved_with_confirmation(
+    db: &crate::database::Database,
+    id: &str,
+    delete: bool,
+    confirmed: bool,
 ) -> Result<(), AppError> {
     use crate::live::{
         engine::{digest, LiveFile},
@@ -2927,6 +2940,10 @@ pub(crate) fn remove_saved(
     let profiles: Vec<_> = target_paths().into_iter().filter(|p| p.exists()).collect();
     let mut paths = profiles.clone();
     paths.extend(legacy_settings_paths(&profiles));
+    let settings_end = paths.len();
+    if confirmed && delete && credentials_path().exists() {
+        paths.push(credentials_path());
+    }
     validate_write_paths(&paths)?;
     let _locks = lock_paths(&paths)?;
     let write = AppWrite::begin(db, "dsh")?;
@@ -2941,14 +2958,30 @@ pub(crate) fn remove_saved(
                 .map_err(|_| AppError::Config("DeepSeek Harness 配置编码无效".into()))
         })
         .collect::<Result<Vec<_>, _>>()?;
+    let reference = format!(
+        "CC_SWITCH_DSH_{}",
+        id.replace('-', "_").to_ascii_uppercase()
+    );
+    let mut owns_key = false;
     let mut next = Vec::new();
     for text in &texts[..profiles.len()] {
+        owns_key |= existing_provider_node(text, id)?
+            .is_some_and(|node| node["apiKeyEnv"].as_str() == Some(&reference));
+        let mut edited = update_provider(text, id, None, false)?;
         if selection_in_profile(text)?.is_some_and(|(selected, _)| selected == id) {
-            return Err(AppError::Config(
-                "此连接正在使用，请先切换到其他连接后再删除。".into(),
-            ));
+            if !confirmed {
+                return Err(AppError::Config(
+                    "此连接正在使用，请先切换到其他连接后再删除。".into(),
+                ));
+            }
+            let mut entry = entries(text)?
+                .into_iter()
+                .find(|e| e["id"].as_str() == Some("agent-default-model"))
+                .ok_or_else(|| AppError::Config("未找到默认模型".into()))?;
+            let remove = clear_deleted_selection(&mut entry["config"])?;
+            edited = replace_entry(&edited, "agent-default-model", (!remove).then_some(entry))?;
         }
-        next.push(update_provider(text, id, None, false)?);
+        next.push(edited);
     }
     ensure_provider_copies_agree(
         &profiles,
@@ -2956,24 +2989,57 @@ pub(crate) fn remove_saved(
         &texts[..profiles.len()],
         id,
     )?;
-    for text in &texts[profiles.len()..] {
+    for text in &texts[profiles.len()..settings_end] {
         let mut settings: Yaml = serde_yaml::from_str(text)
             .map_err(|_| AppError::Config("DeepSeek Harness 设置格式无效".into()))?;
+        let mut changed = false;
         if settings["agent-default-model"]["provider"].as_str() == Some(id) {
-            return Err(AppError::Config(
-                "此连接正在使用，请先切换到其他连接后再删除。".into(),
-            ));
+            if !confirmed {
+                return Err(AppError::Config(
+                    "此连接正在使用，请先切换到其他连接后再删除。".into(),
+                ));
+            }
+            if clear_deleted_selection(&mut settings["agent-default-model"])? {
+                settings
+                    .as_mapping_mut()
+                    .ok_or_else(|| AppError::Config("设置无效".into()))?
+                    .remove(Yaml::from("agent-default-model"));
+            }
+            changed = true;
         }
         if let Some(providers) = settings
             .get_mut("llm-pi-ai")
             .and_then(|layer| layer.get_mut("providers"))
             .and_then(Yaml::as_mapping_mut)
         {
-            providers.remove(Yaml::from(id));
+            changed |= providers.remove(Yaml::from(id)).is_some();
+        }
+        if changed {
             next.push(
                 serde_yaml::to_string(&settings)
                     .map_err(|_| AppError::Config("DeepSeek Harness 设置无法保存".into()))?,
             );
+        } else {
+            next.push(text.clone());
+        }
+    }
+    if let Some(text) = texts.get(settings_end) {
+        // Only remove our exact, now-unreferenced environment entry. Leave
+        // unrelated login records and keys shared by any other profile alone.
+        if owns_key && !next.iter().any(|text| text.contains(&reference)) {
+            let mut creds = credential_document_from(text)?;
+            if creds
+                .get_mut("refs")
+                .and_then(Yaml::as_mapping_mut)
+                .is_some_and(|refs| refs.remove(Yaml::from(reference)).is_some())
+            {
+                next.push(
+                    serde_yaml::to_string(&creds)
+                        .map_err(|_| AppError::Config("无法保存账户设置".into()))?,
+                );
+            } else {
+                next.push(text.clone());
+            }
         } else {
             next.push(text.clone());
         }
@@ -3157,6 +3223,24 @@ mod osir_activation_tests {
         );
         ProviderService::add(&state, AppType::Dsh, provider, false).unwrap();
         state
+    }
+    #[test]
+    #[serial_test::serial]
+    fn confirmed_removal_of_dsh_default_keeps_credentials_plugins_and_user_settings() {
+        let _home = Home::new();
+        let state = state();
+        let original = credential_document(&credentials_path()).unwrap();
+        ProviderService::switch(&state, AppType::Dsh, "fixture-provider").unwrap();
+        assert!(ProviderService::delete(&state, AppType::Dsh, "fixture-provider").is_err());
+        ProviderService::delete_confirmed(&state, AppType::Dsh, "fixture-provider").unwrap();
+        assert!(current_selection().unwrap().is_none());
+        for profile in ["desktop", "web"] {
+            let text = fs::read_to_string(profile_path(profile)).unwrap();
+            assert!(text.contains("keep: true") && !text.contains("fixture-provider"));
+        }
+        assert!(credential_document(&credentials_path()).unwrap() == original);
+        let settings = fs::read_to_string(data_dir().join("settings.yaml")).unwrap();
+        assert!(settings.contains("light") && !settings.contains("fixture-provider"));
     }
     #[test]
     #[serial_test::serial]

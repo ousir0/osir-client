@@ -1,5 +1,5 @@
 //! Windows Codex installs use the signed Microsoft MSIX for the current user.
-//! The GitHub mirror is only a transport; its package hash and Marketplace
+//! Mirrors are transport only. A pinned package hash and Marketplace
 //! signature are verified before Windows package deployment is invoked.
 use super::super::osir_tools::{windows, windows_support as support};
 use super::InstallSource;
@@ -57,7 +57,8 @@ impl Installer {
     ) -> Result<Value, String> {
         let requested_source = source_name(source);
         let (target, installed) = selected(target.as_deref()).await?;
-        let (release, actual_source) = resolve_release(source, std::env::consts::ARCH).await?;
+        let (release, actual_source) =
+            resolve_release(source, machine_architecture()?, installed).await?;
         *self.checked.lock().map_err(|_| "安装状态不可用")? = Some(Plan {
             release: release.clone(),
             target: target.clone(),
@@ -68,6 +69,7 @@ impl Installer {
         Ok(json!({
             "source":requested_source,
             "actualSource":actual_source.as_str(),
+            "githubMirror":release.checksum_url.is_some(),
             "installedBuild":installed,
             "highestDetectedBuild":installed,
             "comparisonComplete":true,
@@ -182,7 +184,7 @@ impl Installer {
                 self.set_progress(operation_id, phase)
             })
             .await?;
-        let expected_architecture = match std::env::consts::ARCH {
+        let expected_architecture = match machine_architecture()? {
             "x86_64" => "x64",
             "aarch64" => "arm64",
             _ => return Err("此 Windows 架构尚未接入 Codex 安装".into()),
@@ -265,23 +267,37 @@ fn source_name(source: InstallSource) -> &'static str {
     }
 }
 
+fn machine_architecture() -> Result<&'static str, String> {
+    let native = std::env::var("PROCESSOR_ARCHITEW6432")
+        .or_else(|_| std::env::var("PROCESSOR_ARCHITECTURE"))
+        .ok();
+    package::install_architecture(std::env::consts::ARCH, native.as_deref())
+}
+
 async fn resolve_release(
     source: InstallSource,
     architecture: &str,
+    installed: Option<u64>,
 ) -> Result<(package::PackageRelease, package::Source), String> {
     match source {
-        InstallSource::OsirMirror => {
-            Ok((mirror_release(architecture).await?, package::Source::Mirror))
-        }
+        InstallSource::OsirMirror => Ok((
+            mirror_release(architecture, installed).await?,
+            package::Source::Mirror,
+        )),
         InstallSource::Official => Ok((
             official_release(architecture).await?,
             package::Source::Official,
         )),
         InstallSource::Auto => {
-            let (mirror, official) =
-                tokio::join!(mirror_release(architecture), official_release(architecture));
+            let (mirror, official) = tokio::join!(
+                mirror_release(architecture, installed),
+                official_release(architecture)
+            );
             match (mirror, official) {
-                (Ok(mirror), Ok(official)) if mirror.build > official.build => {
+                (Ok(mirror), Ok(official))
+                    if mirror.build > official.build
+                        || (mirror.build == official.build && mirror.tag == "osir-object") =>
+                {
                     Ok((mirror, package::Source::Mirror))
                 }
                 (Ok(_), Ok(official)) => Ok((official, package::Source::Official)),
@@ -293,14 +309,42 @@ async fn resolve_release(
     }
 }
 
-async fn mirror_release(architecture: &str) -> Result<package::PackageRelease, String> {
-    let text = fetch_text(GITHUB_RELEASES_API, MAX_API_BYTES).await?;
-    package::parse_mirror_releases(&text, architecture)
+async fn mirror_release(
+    architecture: &str,
+    installed: Option<u64>,
+) -> Result<package::PackageRelease, String> {
+    let release = package::object_release(architecture)?;
+    let response = http_client(Duration::from_secs(8))?
+        .head(&release.url)
+        .send()
+        .await;
+    let available = response.is_ok_and(|r| {
+        r.status() == reqwest::StatusCode::OK
+            && r.url().as_str() == release.url
+            && r.headers()
+                .get(reqwest::header::CONTENT_LENGTH)
+                .and_then(|h| h.to_str().ok())
+                .and_then(|s| s.parse::<u64>().ok())
+                == Some(release.size)
+    });
+    if available && release.build > installed.unwrap_or(0) {
+        return Ok(release);
+    }
+    let github = tokio::time::timeout(Duration::from_secs(8), async {
+        let text = fetch_text(GITHUB_RELEASES_API, MAX_API_BYTES).await?;
+        package::parse_mirror_releases(&text, architecture)
+    })
+    .await;
+    match github {
+        Ok(Ok(package)) if !available || package.build > release.build => Ok(package),
+        _ if available => Ok(release),
+        _ => Err("暂时无法访问 Windows 镜像，请切换至官方更新源或稍后重试。".into()),
+    }
 }
 
 async fn official_release(architecture: &str) -> Result<package::PackageRelease, String> {
     let url = support::package_url(architecture)?;
-    let response = http_client(Duration::from_secs(20))?
+    let response = http_client(Duration::from_secs(10))?
         .head(url)
         .send()
         .await
@@ -316,7 +360,14 @@ async fn official_release(architecture: &str) -> Result<package::PackageRelease,
             .map(str::to_owned)
             .ok_or_else(|| "官方安装包信息不完整".to_string())
     };
-    if header("x-ms-meta-package_identity")? != package::PACKAGE_IDENTITY {
+    if header("x-ms-meta-package_identity")? != package::PACKAGE_IDENTITY
+        || header("x-ms-meta-architecture")?
+            != if architecture == "aarch64" {
+                "arm64"
+            } else {
+                "x64"
+            }
+    {
         return Err("官方安装包身份不符".into());
     }
     let version = header("x-ms-meta-package_version")?;
@@ -332,11 +383,13 @@ async fn download_package(
     mut set_phase: impl FnMut(&str),
 ) -> Result<(tempfile::NamedTempFile, String), String> {
     set_phase("downloading");
-    let response = http_client(Duration::from_secs(30 * 60))?
-        .get(&release.url)
-        .send()
-        .await
-        .map_err(|_| "Windows 安装包下载失败，请重试".to_string())?;
+    let response = http_client(Duration::from_secs(
+        (release.size.div_ceil(256 * 1024) + 180).clamp(1800, 7200),
+    ))?
+    .get(&release.url)
+    .send()
+    .await
+    .map_err(|_| "Windows 安装包下载失败，请重试".to_string())?;
     if !response.status().is_success() {
         return Err("Windows 安装包暂不可下载，请重试或切换下载源".into());
     }
@@ -456,9 +509,10 @@ async fn fetch_text(url: &str, max_bytes: usize) -> Result<String, String> {
         .header(reqwest::header::ACCEPT, "application/vnd.github+json")
         .send()
         .await
-        .map_err(|_| "Windows 版本信息暂不可用，请重试".to_string())?
-        .error_for_status()
         .map_err(|_| "Windows 版本信息暂不可用，请重试".to_string())?;
+    if response.status() != reqwest::StatusCode::OK {
+        return Err("Windows 版本信息暂不可用，请重试".into());
+    }
     if response
         .content_length()
         .is_some_and(|size| size > max_bytes as u64)
@@ -476,8 +530,36 @@ async fn fetch_text(url: &str, max_bytes: usize) -> Result<String, String> {
 }
 
 fn http_client(timeout: Duration) -> Result<reqwest::Client, String> {
-    reqwest::Client::builder()
-        .timeout(timeout)
+    let mut builder = reqwest::Client::builder()
+        .https_only(true)
+        .connect_timeout(Duration::from_secs(10))
+        .read_timeout(Duration::from_secs(90))
+        .redirect(reqwest::redirect::Policy::custom(|attempt| {
+            let github =
+                attempt.previous().first().and_then(|url| url.host_str()) == Some("github.com");
+            let url = attempt.url();
+            if github
+                && attempt.previous().len() == 1
+                && url.scheme() == "https"
+                && url.port().is_none()
+                && url.username().is_empty()
+                && url.password().is_none()
+                && matches!(
+                    url.host_str(),
+                    Some("release-assets.githubusercontent.com" | "objects.githubusercontent.com")
+                )
+            {
+                attempt.follow()
+            } else {
+                attempt.stop()
+            }
+        }))
+        .timeout(timeout);
+    if let Some(proxy) = crate::proxy::http_client::get_current_proxy_url() {
+        builder =
+            builder.proxy(reqwest::Proxy::all(proxy.as_str()).map_err(|_| "请检查网络代理设置")?);
+    }
+    builder
         .build()
         .map_err(|_| "无法准备 Windows 版本检查".into())
 }

@@ -10,7 +10,6 @@ use super::{
 };
 use crate::services::osir::codex_desktop::DesktopInstallation;
 use crate::services::osir::desktop_install::signature_verifier::BUNDLE_ID;
-use serde::Deserialize;
 use serde_json::Value;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Component, Path, PathBuf};
@@ -23,10 +22,7 @@ const WORKBUDDY_BUNDLE_ID: &str = "com.tencent.workbuddy.mac";
 // Read from the installed official Claude.app Info.plist, independently of CLI.
 const DSH_BUNDLE_ID: &str = "com.deepseek.dsh";
 const CLAUDE_BUNDLE_ID: &str = "com.anthropic.claudefordesktop";
-const ANYWHERE_BUNDLE_ID: &str = "com.osir.anywhere.desktop";
 const METADATA_LIMIT: u64 = 64 * 1024;
-const ANYWHERE_DEV_MANIFEST: &str =
-    include_str!("../../resources/products/osir-anywhere/manifest.dev.json");
 const DESKTOP_BUDGET: Duration = Duration::from_secs(3);
 // All Codex launch entries, including the installer panel, share this gate.
 // Reject overlapping clicks instead of queuing multiple starts or restarts.
@@ -34,10 +30,6 @@ static CODEX_LAUNCH_GATE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new
 static DSH_DESKTOP_GATE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 static CLAUDE_DESKTOP_GATE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 static WORKBUDDY_DESKTOP_GATE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
-static ANYWHERE_DESKTOP_GATE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
-
-#[path = "osir_macos_security_guidance.rs"]
-mod security_guidance;
 
 fn codex_launch_guard() -> Result<tokio::sync::MutexGuard<'static, ()>, String> {
     CODEX_LAUNCH_GATE
@@ -60,9 +52,6 @@ fn desktop_action_guard(id: &str) -> Result<tokio::sync::MutexGuard<'static, ()>
         "workbuddy" => WORKBUDDY_DESKTOP_GATE
             .try_lock()
             .map_err(|_| "此桌面应用正在启动、重启或关闭，请稍后重试".into()),
-        "osir-anywhere" => ANYWHERE_DESKTOP_GATE
-            .try_lock()
-            .map_err(|_| "OSIR Anywhere 正在打开，请稍后重试".into()),
         _ => Err("此工具不支持从客户端关闭桌面应用".into()),
     }
 }
@@ -70,7 +59,6 @@ fn desktop_action_guard(id: &str) -> Result<tokio::sync::MutexGuard<'static, ()>
 include!("osir_tools_macos_runtime.rs");
 include!("osir_tools_codex_profile.rs");
 include!("osir_tools_desktop_lifecycle.rs");
-include!("osir_tools_dsh_background.rs");
 
 #[derive(Debug)]
 struct InspectionError {
@@ -92,13 +80,6 @@ fn candidates(id: &str) -> Vec<PathBuf> {
 
 fn candidate_roots(id: &str, home: Option<&Path>) -> Vec<PathBuf> {
     let mut roots = Vec::new();
-    if id == "osir-anywhere" {
-        if let Some(home) = home {
-            roots.push(home.join("Applications"));
-        }
-        roots.push(PathBuf::from("/Applications"));
-        return roots;
-    }
     if id == "codex" {
         if let Some(home) = home {
             // Prefer the copy updated by OSIR over another system installation.
@@ -115,7 +96,6 @@ fn candidate_roots(id: &str, home: Option<&Path>) -> Vec<PathBuf> {
 
 fn candidate_paths(id: &str, roots: &[PathBuf]) -> Vec<PathBuf> {
     let names: &[&str] = match id {
-        "osir-anywhere" => &["OSIR Anywhere.app"],
         "codex" => &["Codex.app", "ChatGPT.app"],
         "claude-desktop" => &["Claude.app"],
         "dsh" => &["DeepSeek Harness.app"],
@@ -128,54 +108,8 @@ fn candidate_paths(id: &str, roots: &[PathBuf]) -> Vec<PathBuf> {
         .collect()
 }
 
-#[derive(Debug, Deserialize)]
-struct AnywhereManifest {
-    product_id: String,
-    display_name: String,
-    bundle_display_name: String,
-    distribution: String,
-    bundle_id: String,
-    bundle_name: String,
-    install_enabled: bool,
-    download_url: Option<String>,
-}
-
-fn anywhere_manifest() -> Result<AnywhereManifest, String> {
-    let manifest: AnywhereManifest = serde_json::from_str(ANYWHERE_DEV_MANIFEST)
-        .map_err(|_| "OSIR Anywhere 配置无效".to_string())?;
-    if manifest.product_id != "osir-anywhere"
-        || manifest.display_name != "OSIR Anywhere"
-        || manifest.bundle_display_name != "OSIR Anywhere"
-        || manifest.distribution != "osir_standalone"
-        || manifest.bundle_id != ANYWHERE_BUNDLE_ID
-        || manifest.bundle_name != "OSIR Anywhere.app"
-        || manifest.install_enabled
-        || manifest.download_url.is_some()
-    {
-        return Err("OSIR Anywhere 配置不符合本地检测要求".into());
-    }
-    Ok(manifest)
-}
-
 pub(super) async fn detect(id: &str) -> OsirToolDetection {
     detect_candidates(id, &candidates(id)).await
-}
-
-pub(super) async fn detect_anywhere(app: &tauri::AppHandle) -> OsirToolDetection {
-    let mut record = detect("osir-anywhere").await;
-    if record.status != ToolStatus::Installed {
-        return record;
-    }
-    match current_desktop_instance(app, "osir-anywhere").await {
-        Ok(Some(instance)) => {
-            record.version = instance.installation.version;
-            record.path = Some(instance.installation.path);
-            record.runtime_status = ToolRuntimeStatus::Running;
-        }
-        Ok(None) => record.runtime_status = ToolRuntimeStatus::Stopped,
-        Err(_) => record.runtime_status = ToolRuntimeStatus::Unavailable,
-    }
-    record
 }
 
 async fn detect_candidates(id: &str, paths: &[PathBuf]) -> OsirToolDetection {
@@ -274,17 +208,7 @@ fn installation_from_metadata(
     id: &str,
     metadata: &Value,
 ) -> Result<Option<DesktopInstallation>, InspectionError> {
-    let expected_id = if id == "osir-anywhere" {
-        let manifest = anywhere_manifest().map_err(|_| InspectionError { installed: true })?;
-        if manifest.bundle_display_name != "OSIR Anywhere"
-            || manifest.distribution != "osir_standalone"
-        {
-            return Err(InspectionError { installed: true });
-        }
-        ANYWHERE_BUNDLE_ID
-    } else {
-        desktop_identity(id).ok_or(())?
-    };
+    let expected_id = desktop_identity(id).ok_or(())?;
     let bundle_id = metadata
         .get("CFBundleIdentifier")
         .and_then(Value::as_str)
@@ -379,7 +303,7 @@ async fn system_output(
         .map_err(|_| ())
 }
 
-pub(super) async fn checked_launch_path(id: &str) -> Result<PathBuf, String> {
+async fn checked_launch_path(id: &str) -> Result<PathBuf, String> {
     let label = desktop_label(id);
     let discovered = detect(id).await;
     let path = discovered
@@ -410,103 +334,6 @@ pub(super) async fn launch_desktop(
     let _guard = desktop_action_guard(id)?;
     let path = checked_launch_path(id).await?;
     launch_checked_desktop(app, id, &path, restart).await
-}
-
-pub(in crate::commands) async fn handoff_bundle() -> Result<PathBuf, String> {
-    checked_launch_path("osir-anywhere").await
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(in crate::commands) enum HandoffLaunchStatus {
-    Opened,
-    AwaitingSystemApproval,
-}
-
-pub(in crate::commands) async fn launch_handoff_bundle(
-    bundle: &Path,
-    flow_id: &str,
-) -> Result<HandoffLaunchStatus, String> {
-    let _guard = desktop_action_guard("osir-anywhere")?;
-    if flow_id.len() != 43
-        || !flow_id
-            .bytes()
-            .all(|c| c.is_ascii_alphanumeric() || b"_-".contains(&c))
-        || checked_launch_path("osir-anywhere").await? != bundle
-    {
-        return Err("Anywhere 安装状态已改变，请重试".into());
-    }
-    // A second Electron process forwards the non-sensitive flow ID to the
-    // existing instance, then exits through its single-instance lock.
-    let mut command = tokio::process::Command::new("/usr/bin/open");
-    command
-        .args(["-n", "-a"])
-        .arg(bundle)
-        .args(["--args", "--osir-client-handoff-flow", flow_id]);
-    command
-        .env("LC_ALL", "C")
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::piped())
-        .kill_on_drop(true);
-    let (status, stderr) =
-        tokio::time::timeout(Duration::from_secs(5), bounded_anywhere_open(&mut command))
-            .await
-            .map_err(|_| "Anywhere 打开超时，请重试")?
-            .map_err(|_| "Anywhere 无法打开，请重试")?;
-    if !status.success() {
-        if security_guidance::should_open_security_settings(status.code(), &stderr) {
-            open_privacy_security_settings().await;
-            return Ok(HandoffLaunchStatus::AwaitingSystemApproval);
-        }
-        return Err("Anywhere 无法打开，请检查安装后重试".into());
-    }
-    Ok(HandoffLaunchStatus::Opened)
-}
-
-pub(in crate::commands) async fn handoff_bundle_running(
-    app: &tauri::AppHandle,
-    bundle: &Path,
-) -> Result<bool, String> {
-    let instance = current_desktop_instance(app, "osir-anywhere").await?;
-    Ok(instance.is_some_and(|instance| instance.installation.path == bundle.to_string_lossy()))
-}
-
-// Capture only bounded native diagnostics; never log/return stderr (which can
-// contain local paths). Both reads and child exit share the caller's 5s budget.
-async fn bounded_anywhere_open(
-    command: &mut tokio::process::Command,
-) -> std::io::Result<(std::process::ExitStatus, Vec<u8>)> {
-    use tokio::io::AsyncReadExt;
-    let mut child = command.spawn()?;
-    let stderr = child
-        .stderr
-        .take()
-        .ok_or_else(|| std::io::Error::other("missing stderr"))?;
-    let capture = async {
-        let mut bytes = Vec::new();
-        stderr
-            .take((security_guidance::OPEN_STDERR_LIMIT + 1) as u64)
-            .read_to_end(&mut bytes)
-            .await?;
-        if bytes.len() > security_guidance::OPEN_STDERR_LIMIT {
-            return Err(std::io::Error::other("open diagnostic exceeds limit"));
-        }
-        Ok(bytes)
-    };
-    // An oversized stream errors immediately; timeout/error drops the child
-    // with kill_on_drop rather than leaving open blocked on a full pipe.
-    tokio::try_join!(child.wait(), capture)
-}
-
-async fn open_privacy_security_settings() {
-    let mut settings = tokio::process::Command::new("/usr/bin/open");
-    settings.arg(security_guidance::SECURITY_SETTINGS_URL);
-    settings
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .kill_on_drop(true);
-    let _ = tokio::time::timeout(Duration::from_secs(5), settings.status()).await;
 }
 
 /// The installer holds its transaction/filesystem leases and supplies its
@@ -766,3 +593,13 @@ pub(super) async fn launch_workbuddy(
 #[cfg(test)]
 #[path = "osir_tools_macos_tests.rs"]
 mod tests;
+
+pub(super) async fn workbuddy_install_guard(
+    app: &tauri::AppHandle,
+) -> Result<tokio::sync::MutexGuard<'static, ()>, String> {
+    let guard = desktop_action_guard("workbuddy")?;
+    if current_desktop_instance(app, "workbuddy").await?.is_some() {
+        return Err("请先保存工作并退出 WorkBuddy，再重试更新".into());
+    }
+    Ok(guard)
+}

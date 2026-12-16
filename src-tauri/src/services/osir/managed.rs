@@ -7,12 +7,12 @@ use serde_json::{json, Value};
 use super::{
     auth::AuthConfig,
     credentials::CredentialBackend,
-    key_vault::{KeyTool, KeyVault, LocalCredentialBackend, GATEWAY_ORIGIN},
+    key_vault::{KeyTool, KeyVault, KeyVaultError, LocalCredentialBackend, GATEWAY_ORIGIN},
 };
 pub use crate::provider::ManagedBinding;
 use crate::{
     app_config::AppType,
-    error::AppError,
+    error::{AppError, OsirCredentialIssue},
     provider::{AuthBindingSource, Provider},
 };
 
@@ -274,7 +274,7 @@ pub fn resolve_provider(app_type: &AppType, provider: &Provider) -> Result<Provi
     }
     let vault = vault().map_err(|_| {
         log::warn!("OSIR managed credential resolution failed: vault_unavailable");
-        invalid()
+        OsirCredentialIssue::Temporary
     })?;
     resolve_with_vault(app_type, provider, &vault)
 }
@@ -476,6 +476,16 @@ pub(crate) mod test_support {
         assert!(FIXTURE.with(|slot| slot.borrow().is_none()));
     }
 }
+fn credential_issue(error: KeyVaultError) -> OsirCredentialIssue {
+    match error {
+        KeyVaultError::Unavailable | KeyVaultError::Storage => OsirCredentialIssue::Temporary,
+        KeyVaultError::InteractionRequired => OsirCredentialIssue::ConfirmAccess,
+        KeyVaultError::BindingMismatch | KeyVaultError::InvalidFormat => {
+            OsirCredentialIssue::Changed
+        }
+    }
+}
+
 fn resolve_with_vault<B: CredentialBackend>(
     app: &AppType,
     provider: &Provider,
@@ -483,18 +493,18 @@ fn resolve_with_vault<B: CredentialBackend>(
 ) -> Result<Provider, AppError> {
     validate_provider(app, provider).map_err(|_| {
         log::warn!("OSIR managed credential resolution failed: provider_validation");
-        invalid()
+        OsirCredentialIssue::Changed
     })?;
     let managed = binding(provider).ok_or_else(invalid)?;
     let secret = vault
         .load(&managed.reference, &managed.binding)
         .map_err(|error| {
             log::warn!("OSIR managed credential resolution failed: {error:?}");
-            invalid()
+            credential_issue(error)
         })?
         .ok_or_else(|| {
             log::warn!("OSIR managed credential resolution failed: key_missing");
-            invalid()
+            OsirCredentialIssue::Missing
         })?;
     let mut result = provider.clone();
     result.settings_config = sanitize_settings(app, provider, &provider.settings_config)?;

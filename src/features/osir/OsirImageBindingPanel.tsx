@@ -43,9 +43,11 @@ type ImageConfig = {
 
 /** One Codex-wide selection. Secrets are input-only and stored by the native service. */
 export function OsirImageBindingPanel({
+  preferredProvider,
   openRequest = 0,
   onOpenHandled,
 }: {
+  preferredProvider?: string;
   openRequest?: number;
   onOpenHandled?: () => void;
 }) {
@@ -55,11 +57,13 @@ export function OsirImageBindingPanel({
   const desktop =
     typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
   const config = useQuery({
-    queryKey: ["osir-global-image", generation],
+    queryKey: preferredProvider
+      ? ["osir-global-image", generation, preferredProvider]
+      : ["osir-global-image", generation],
     enabled: desktop && !!session.data?.connected,
     queryFn: async () => {
       const current = await invoke<ImageConfig>("osir_image_get");
-      return current.selection
+      return current.selection || preferredProvider
         ? current
         : invoke<ImageConfig>("osir_image_auto_default", { generation });
     },
@@ -79,6 +83,12 @@ export function OsirImageBindingPanel({
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
   const selected = config.data?.selection;
+  const match = preferredProvider
+    ? config.data?.candidates.find(
+        (row) => row.provider_id === preferredProvider,
+      )
+    : undefined;
+  const suggested = preferredProvider && !selected ? match : undefined;
   const groups = useAccountResource<{ id: number; name?: string }[]>(
     "groups",
     {},
@@ -178,8 +188,13 @@ export function OsirImageBindingPanel({
     : "尚未设置已保存绑定";
 
   function restoreDraft() {
-    setSource(selected?.source || "saved");
-    setProviderId(selected?.provider_id || "");
+    setSource(
+      selected?.source ||
+        (preferredProvider && !config.data?.candidates.length
+          ? "custom"
+          : "saved"),
+    );
+    setProviderId(selected?.provider_id || suggested?.provider_id || "");
     setEndpoint(selected?.endpoint || "https://api.osirclaw.com/v1");
     setModel(selected?.model || "");
     setKey("");
@@ -230,6 +245,11 @@ export function OsirImageBindingPanel({
             };
       const result = await invoke<ImageConfig>("osir_image_save", { request });
       query.setQueryData(["osir-global-image", generation], result);
+      if (preferredProvider)
+        query.setQueryData(
+          ["osir-global-image", generation, preferredProvider],
+          result,
+        );
       setKey("");
       setDirty(false);
       setEditing(false);
@@ -265,7 +285,11 @@ export function OsirImageBindingPanel({
                 ? "正在读取配置…"
                 : config.isError
                   ? "配置读取失败"
-                  : savedCaption}
+                  : preferredProvider && !selected
+                    ? suggested
+                      ? "当前分组支持生图，可使用本次密钥"
+                      : "未匹配到当前分组，可另选密钥或自定义接口"
+                    : savedCaption}
             </small>
           </div>
           <span className="osir-group-tag">
@@ -280,7 +304,13 @@ export function OsirImageBindingPanel({
           )}
           <SheetTrigger asChild>
             <button disabled={!desktop || config.isPending || busy}>
-              配置生图
+              {preferredProvider
+                ? selected
+                  ? "调整生图"
+                  : suggested
+                    ? "确认生图设置"
+                    : "手动配置"
+                : "配置生图"}
             </button>
           </SheetTrigger>
         </div>
@@ -409,6 +439,13 @@ export function OsirImageBindingPanel({
                     {config.data?.candidates.map((p) => (
                       <option value={p.provider_id} key={p.provider_id}>
                         {p.name} · {p.masked_key}
+                        {preferredProvider
+                          ? p.provider_id === preferredProvider
+                            ? " · 本次连接"
+                            : " · " +
+                              (currentGroups?.find((g) => g.id === p.group_id)
+                                ?.name ?? "其他分组")
+                          : ""}
                       </option>
                     ))}
                   </select>

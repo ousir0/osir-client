@@ -951,6 +951,29 @@ pub(crate) fn commit_selection(
     .map_err(|_| ImageBindingError)??;
     selection.dto()
 }
+pub(crate) fn clear_removed_provider(
+    tx: &rusqlite::Transaction<'_>,
+    id: &str,
+) -> rusqlite::Result<()> {
+    use rusqlite::OptionalExtension;
+    let encoded: Option<String> = tx
+        .query_row(
+            "SELECT value FROM settings WHERE key=?1",
+            [SELECTION_KEY],
+            |r| r.get(0),
+        )
+        .optional()?;
+    if let Some(encoded) = encoded {
+        if serde_json::from_str::<AppliedImage>(&encoded).is_ok_and(|s| s.binding.provider_id == id)
+        {
+            tx.execute(
+                "DELETE FROM settings WHERE key=?1 AND value=?2",
+                rusqlite::params![SELECTION_KEY, encoded],
+            )?;
+        }
+    }
+    Ok(())
+}
 fn load_selection(db: &crate::database::Database) -> Result<Option<AppliedImage>> {
     match db
         .get_setting(SELECTION_KEY)

@@ -32,6 +32,7 @@ export function defaultConnectionModel(
       return /claude|opus|sonnet|haiku/.test(name);
     if (tool === "codex") return /^(?:gpt-|o\d)/.test(name);
     if (tool === "gemini") return name.startsWith("gemini-");
+    if (tool === "dsh") return name.startsWith("deepseek-");
     return true;
   });
   // Catalogs currently expose IDs, not release timestamps. Compare numeric

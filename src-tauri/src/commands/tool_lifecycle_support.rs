@@ -146,6 +146,8 @@ pub(super) fn classify_diagnostic(text: &str) -> Failure {
         "'npm.cmd' is not recognized",
         "the term 'npm' is not recognized",
         "requires node.js",
+        "requires node ",
+        "requires nodejs ",
     ]) {
         Failure::Node
     } else {

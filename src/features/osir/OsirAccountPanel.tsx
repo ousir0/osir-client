@@ -579,7 +579,7 @@ export function OsirAccountPanel({
             disabled={!canAuthorize}
             onChange={(event) => setAllowKeyCreation(event.target.checked)}
           />
-          允许在客户端创建密钥（可选，浏览器中再次确认）
+          允许在客户端创建密钥、切换分组（可选，浏览器中确认）
         </label>
       )}
       <div className="osir-auth-actions">

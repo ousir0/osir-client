@@ -152,12 +152,9 @@ const inputFiles = [
   ".node-version",
   "rust-toolchain.toml",
   "tests/config/claudeKeyFields.json",
-  "tests/components/useOsirAnywhere.test.tsx",
   "tests/fixtures/copilot-endpoint-cases.json",
   "src-tauri/src/database/upstream_v26_schema.sql",
   "src-tauri/src/database/upstream_v31_schema.sql",
-  "src-tauri/resources/products/osir-anywhere/release-public.pub",
-  "src-tauri/resources/products/osir-anywhere/manifest.dev.json",
   "scripts/osir-build.mjs",
   "scripts/osir-release-version.mjs",
   "scripts/osir-release-version.test.mjs",
@@ -220,7 +217,10 @@ const inputPatterns = {
   "src-tauri":
     /^(?:tauri(?:\.[\w-]+)*\.conf\.json5?|.*\.entitlements(?:\.plist)?)$/,
 };
+// Both the fingerprint and the export skip these directory entries, including
+// Finder metadata that may be created while browsing the source tree.
 const excludedInputDirectories = new Set([
+  ".DS_Store",
   ".git",
   "node_modules",
   "target",

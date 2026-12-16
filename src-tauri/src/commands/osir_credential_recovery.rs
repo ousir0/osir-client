@@ -43,6 +43,7 @@ fn tool(value: &str) -> Result<AppType, String> {
         "opencode" => Ok(AppType::OpenCode),
         "dsh" => Ok(AppType::Dsh),
         "gemini" => Ok(AppType::Gemini),
+        "agy" => Ok(AppType::Agy),
         _ => Err("此工具不支持恢复账户连接凭据".into()),
     }
 }
@@ -184,6 +185,8 @@ fn recover_connections_with(
         AppType::Claude,
         AppType::ClaudeDesktop,
         AppType::OpenCode,
+        AppType::Dsh,
+        AppType::Agy,
         AppType::Gemini,
     ] {
         let Ok(providers) = db.get_all_providers(app.as_str()) else {

@@ -116,6 +116,7 @@ export function ToolLaunchButton({
   installation,
   desktop,
   target: requestedTarget,
+  preferRestart = false,
   disabled = false,
   className,
   onLaunch,
@@ -125,6 +126,7 @@ export function ToolLaunchButton({
   installation?: LocalToolInstallation;
   desktop: boolean;
   target?: ToolLaunchTarget;
+  preferRestart?: boolean;
   disabled?: boolean;
   className?: string;
   onLaunch?: () => Promise<ToolLaunchResult | void>;
@@ -202,38 +204,46 @@ export function ToolLaunchButton({
     onBusyChange?.(true);
     return () => onBusyChange?.(false);
   }, [launch.isPending, onBusyChange]);
+  const restartFirst = preferRestart && running && !onLaunch;
   const label = launch.isPending
     ? "正在打开…"
-    : running
-      ? "运行中"
-      : codexCli
-        ? "打开 CLI"
-        : "打开";
+    : restartFirst
+      ? "重启 " + name
+      : running
+        ? "运行中"
+        : codexCli
+          ? "打开 CLI"
+          : "打开";
   return (
     <>
       <span className="osir-tool-launch-actions">
         <button
           type="button"
           className={className}
-          disabled={!canLaunch || launching}
+          disabled={!canLaunch || launching || (restartFirst && !canRestart)}
           aria-busy={launch.isPending || undefined}
           aria-label={
-            launch.isPending
-              ? `正在打开 ${name}`
-              : running
-                ? `${name}：运行中`
-                : `打开 ${name}`
+            restartFirst
+              ? label
+              : launch.isPending
+                ? `正在打开 ${name}`
+                : running
+                  ? `${name}：运行中`
+                  : `打开 ${name}`
           }
           onClick={() => {
             if (
               canLaunch &&
               query.isMutating({ mutationKey: TOOL_ACTION_QUERY }) === 0
             )
-              launch.mutate(false);
+              if (restartFirst) setRestartConfirm(true);
+              else launch.mutate(false);
           }}
         >
           {launch.isPending ? (
             <Loader2 size={15} className="animate-spin" aria-hidden="true" />
+          ) : restartFirst ? (
+            <RotateCw size={15} aria-hidden="true" />
           ) : target === "desktop" ? (
             <Monitor size={15} aria-hidden="true" />
           ) : (
@@ -241,7 +251,7 @@ export function ToolLaunchButton({
           )}
           {label}
         </button>
-        {target === "desktop" && running && !onLaunch && (
+        {target === "desktop" && running && !onLaunch && !restartFirst && (
           <button
             type="button"
             className="osir-tool-restart"

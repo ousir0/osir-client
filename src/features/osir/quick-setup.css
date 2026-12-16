@@ -1,0 +1,575 @@
+.osir-drawer.osir-setup {
+  width: min(688px, 94vw);
+  max-width: none;
+  height: min(504px, 92dvh);
+  max-height: 92dvh;
+  overflow: hidden;
+  gap: 0;
+  padding: 0;
+  border-radius: var(--osir-radius);
+  font-size: 13px;
+  color: var(--osir-text);
+}
+.osir-setup .setup-top,
+.osir-setup .setup-bottom,
+.setup-top ol,
+.setup-top li,
+.setup-top li span,
+.setup-result strong {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+.osir-setup .setup-top {
+  justify-content: space-between;
+  padding: 14px 24px;
+  border-bottom: 1px solid var(--osir-border);
+}
+.setup-top ol {
+  padding: 0;
+  margin: 0;
+  gap: 24px;
+}
+.setup-top li {
+  color: var(--osir-muted);
+  gap: 7px;
+}
+.setup-top li span {
+  justify-content: center;
+  background: var(--osir-bg);
+  border-radius: 50%;
+  width: 24px;
+  height: 24px;
+  font-size: 12px;
+}
+.setup-top li[aria-current],
+.setup-top li[data-done="true"] {
+  color: var(--osir-accent-strong);
+  font-weight: 600;
+}
+.setup-top li[aria-current] span,
+.setup-top li[data-done="true"] span {
+  background: var(--osir-primary);
+  color: white;
+}
+.osir-setup .setup-body {
+  flex: 1;
+  min-height: 0;
+  overflow: auto;
+  padding: 22px 24px;
+}
+.setup-heading h2 {
+  font-size: 20px;
+  font-weight: 600;
+  line-height: 1.4;
+}
+.osir-setup .setup-heading h2 + p {
+  margin: 4px 0 0;
+  color: var(--osir-muted);
+  font-size: 13px;
+  line-height: 1.6;
+}
+.setup-options {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 10px;
+}
+.osir-setup .setup-options button {
+  height: auto;
+  min-height: 60px;
+  gap: 14px;
+  justify-content: flex-start;
+  padding: 7px 16px;
+  border-radius: 8px;
+  text-align: left;
+}
+.osir-setup .setup-options button[aria-pressed="true"] {
+  background: var(--osir-accent-soft);
+  border-color: var(--osir-primary);
+  color: var(--osir-accent-strong);
+}
+.setup-options button span {
+  flex: 1;
+}
+.setup-options small {
+  display: block;
+  color: var(--osir-muted);
+  font-size: 12px;
+  margin-top: 4px;
+  font-weight: 400;
+}
+.osir-setup .setup-bottom {
+  padding: 12px 24px;
+  border-top: 1px solid var(--osir-border);
+}
+.osir-setup .setup-body > .setup-bottom {
+  margin: auto -24px -22px;
+}
+.setup-bottom > button:first-child {
+  margin-right: auto;
+}
+.osir-setup .setup-bottom .primary {
+  min-width: 110px;
+}
+.osir-setup summary {
+  cursor: pointer;
+  padding: 6px 0;
+  color: var(--osir-accent-strong);
+}
+.osir-setup .setup-options button[aria-pressed] > :first-child {
+  flex: 0 0 26px;
+  width: 26px;
+}
+.osir-setup .setup-options button[aria-pressed] > span:nth-child(2) {
+  flex: 1;
+  text-align: left;
+}
+.osir-setup .osir-form[aria-label="创建账户密钥"] > p.osir-muted {
+  margin: 0;
+}
+.osir-shell .osir-workspace-toolbar .setup-trigger {
+  margin-right: 10px;
+  min-height: 28px;
+  height: 28px;
+  border: 0;
+  color: var(--osir-primary);
+  background: transparent;
+  font-weight: 600;
+}
+.osir-setup .osir-image-global {
+  width: 100%;
+  min-width: 0;
+  background: white;
+  border-radius: 8px;
+  padding: 0;
+}
+.osir-setup .setup-result {
+  display: grid;
+  gap: 18px;
+  grid-template-columns: minmax(0, 1fr);
+}
+.osir-setup .setup-result .osir-image-compact {
+  display: flex;
+  gap: 8px;
+  align-items: center;
+}
+.osir-setup .setup-result .osir-image-caption {
+  flex: 1;
+  min-width: 0;
+}
+.osir-setup .setup-result .osir-image-caption small {
+  display: block;
+  overflow-wrap: anywhere;
+}
+.osir-setup .setup-result .osir-image-caption strong {
+  font-size: 13px;
+}
+.osir-setup .osir-form select {
+  max-width: 100%;
+  min-width: 0;
+}
+.osir-setup .setup-top {
+  padding: 12px 24px;
+}
+.osir-setup .setup-top ol {
+  gap: 14px;
+}
+.osir-setup .setup-top li:not(:last-child):after {
+  content: "";
+  width: 26px;
+  height: 1px;
+  background: var(--osir-border);
+  margin-left: 6px;
+}
+.osir-setup .setup-top .setup-dismiss,
+.osir-setup .setup-row-title button {
+  border: 0;
+  min-height: 30px;
+  height: 30px;
+  padding: 0 6px;
+  color: var(--osir-muted);
+  background: transparent;
+}
+.osir-setup .setup-heading {
+  display: flex;
+  align-items: center;
+  gap: 14px;
+  margin: 0 0 20px;
+}
+.osir-setup .setup-heading h2 {
+  outline: 0;
+  color: var(--osir-text);
+}
+.setup-brand {
+  display: grid;
+  place-items: center;
+  flex: none;
+  width: 46px;
+  height: 46px;
+  border: 1px solid var(--osir-border);
+  border-radius: 8px;
+}
+.osir-setup[data-step="choose"] .setup-body {
+  display: flex;
+  padding-top: 16px;
+  flex-direction: column;
+}
+.osir-setup .setup-bottom {
+  min-height: 66px;
+  flex-shrink: 0;
+}
+.osir-setup .setup-cta:empty {
+  display: none;
+}
+.osir-setup .setup-cta {
+  display: flex;
+  gap: 8px;
+  align-items: center;
+  min-width: 0;
+}
+.osir-setup .setup-cta p {
+  font-size: 12px;
+  max-width: 310px;
+}
+.osir-setup .setup-cta button {
+  white-space: nowrap;
+}
+.osir-setup .setup-connection .osir-key-tabs {
+  margin: 0 0 16px;
+}
+.osir-setup .setup-connection .osir-tabs {
+  gap: 25px;
+}
+.osir-setup .setup-rows {
+  display: grid;
+  gap: 8px;
+  min-width: 0;
+}
+.osir-setup .setup-option,
+.setup-selection,
+.setup-row-title,
+.setup-summary,
+.setup-pagination,
+.setup-search {
+  display: flex;
+  gap: 12px;
+  align-items: center;
+  min-width: 0;
+}
+.osir-setup .setup-option {
+  padding: 12px 16px;
+  border: 1px solid var(--osir-border);
+  border-radius: 8px;
+  cursor: pointer;
+  min-height: 46px;
+}
+.osir-setup .setup-option:hover {
+  border-color: var(--osir-accent-border);
+}
+.osir-setup .setup-option[data-selected="true"] {
+  background: var(--osir-accent-soft);
+  border-color: var(--osir-primary);
+  color: var(--osir-accent-strong);
+}
+.osir-setup .setup-option:focus-within {
+  outline: 2px solid var(--osir-accent-border);
+  outline-offset: 1px;
+}
+.osir-setup .setup-option input[type="radio"] {
+  width: 16px;
+  height: 16px;
+  min-height: 16px;
+  flex: none;
+  accent-color: var(--osir-primary);
+  margin: 0;
+}
+.osir-setup .setup-option strong,
+.setup-selection strong,
+.setup-option span,
+.setup-summary strong {
+  overflow-wrap: anywhere;
+  min-width: 0;
+}
+.osir-setup .setup-option small,
+.setup-group,
+.setup-selection span,
+.setup-empty,
+.setup-result p {
+  color: var(--osir-muted);
+  font-size: 13px;
+  line-height: 1.65;
+}
+.osir-setup .setup-option small {
+  margin-left: 12px;
+}
+.setup-group,
+.setup-recommended,
+.setup-summary strong,
+.setup-selection span:last-child {
+  margin-left: auto;
+  text-align: right;
+  overflow-wrap: anywhere;
+}
+.setup-recommended {
+  color: var(--osir-accent-strong);
+  font-weight: 600;
+  font-size: 12px;
+  flex: none;
+}
+.setup-selection,
+.setup-summary {
+  padding: 12px 16px;
+  background: var(--osir-bg);
+  border-radius: 8px;
+}
+.setup-summary svg {
+  color: #258363;
+}
+.setup-summary strong {
+  font-size: 14px;
+}
+.osir-setup .setup-row-title {
+  justify-content: space-between;
+  margin: 10px 0 6px;
+}
+.osir-setup .setup-row-title button {
+  color: var(--osir-primary);
+}
+.setup-search {
+  margin-bottom: 12px;
+}
+.setup-search input {
+  flex: 1;
+}
+.setup-pagination {
+  justify-content: flex-end;
+  margin-top: 10px;
+}
+.osir-setup .setup-connection details {
+  background: var(--osir-bg);
+  padding: 8px 12px;
+  border-radius: 8px;
+  overflow-wrap: anywhere;
+}
+.osir-setup .setup-connection .osir-form {
+  gap: 14px;
+}
+.osir-setup .setup-result .osir-image-global {
+  margin: 0;
+}
+.osir-setup .setup-result .osir-image-compact {
+  padding: 14px 16px;
+}
+.osir-setup .setup-result p {
+  margin: 0;
+}
+.osir-setup .osir-managed-desktop {
+  padding: 0;
+  border: none;
+}
+.osir-setup .osir-desktop-actions:has(+ .osir-desktop-operation) {
+  margin: 0;
+}
+.osir-setup .osir-desktop-actions button[aria-label="检查可安装版本"] {
+  min-height: 28px;
+  color: var(--osir-primary);
+  border: none;
+}
+.osir-setup .setup-connection [hidden] {
+  display: none;
+}
+
+.osir-setup .setup-key-row {
+  padding: 0 12px 0 0;
+  gap: 10px;
+}
+.setup-key-row label {
+  display: flex;
+  flex: 1;
+  align-items: center;
+  gap: 12px;
+  min-width: 0;
+  padding: 12px 0 12px 14px;
+  cursor: pointer;
+}
+.osir-setup .setup-key-row button.setup-switch-group,
+.osir-setup .setup-model-item button,
+.osir-setup .setup-models .setup-row-title button {
+  border: 0;
+  background: transparent;
+  color: var(--osir-accent-strong);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  height: 26px;
+  min-height: 26px;
+  gap: 5px;
+  padding: 0 5px;
+  font-size: 12px;
+  font-weight: 500;
+  white-space: nowrap;
+  flex: none;
+}
+.osir-setup .setup-key-row button.setup-switch-group:hover,
+.osir-setup .setup-model-item button:hover:not(:disabled),
+.osir-setup .setup-models .setup-row-title button:hover:not(:disabled) {
+  background: var(--osir-accent-soft);
+}
+.osir-setup .setup-cta:only-child,
+.setup-group-actions {
+  flex: 1;
+}
+.setup-group-actions {
+  display: flex;
+  justify-content: space-between;
+  gap: 10px;
+}
+.setup-key-change {
+  display: grid;
+  gap: 16px;
+}
+.setup-key-change p,
+.setup-group-note {
+  font-size: 13px;
+  line-height: 1.6;
+  color: var(--osir-muted);
+  margin: 0;
+}
+.setup-group-note {
+  margin-bottom: 10px;
+  color: var(--osir-accent-strong);
+}
+.setup-key-change label,
+.setup-roles label {
+  display: grid;
+  gap: 6px;
+  min-width: 0;
+}
+.osir-setup .setup-key-change select,
+.osir-setup .setup-roles select {
+  min-width: 0;
+  width: 100%;
+  height: 36px;
+  padding: 0 8px;
+  border-radius: 8px;
+  border: 1px solid var(--osir-border);
+  background: var(--osir-surface, white);
+  color: var(--osir-text);
+  font-size: 13px;
+}
+.setup-roles {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 16px;
+}
+.osir-setup .setup-models .setup-row-title {
+  margin: 10px 0;
+  justify-content: start;
+  gap: 6px;
+}
+.osir-setup .setup-models .setup-row-title strong {
+  margin-right: auto;
+  font-weight: 500;
+}
+.osir-setup .setup-models .setup-row-title button:last-child {
+  border: 1px solid var(--osir-border);
+  padding: 0 8px;
+  height: 29px;
+  margin-left: 4px;
+  color: var(--osir-text);
+}
+.osir-setup .setup-models .setup-model-search {
+  position: relative;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  margin-bottom: 10px;
+  color: var(--osir-muted);
+}
+.setup-model-search svg {
+  position: absolute;
+  left: 12px;
+  pointer-events: none;
+}
+.osir-setup .setup-model-search input[type="search"] {
+  padding-left: 34px;
+  width: 100%;
+  height: 34px;
+  min-height: 34px;
+}
+.setup-model-list {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 7px 9px;
+}
+.setup-model-item {
+  display: flex;
+  align-items: center;
+  min-width: 0;
+  gap: 3px;
+  padding: 6px 6px 6px 11px;
+  border: 1px solid var(--osir-border);
+  border-radius: 8px;
+  min-height: 40px;
+}
+.setup-model-item[data-default="true"] {
+  background: var(--osir-accent-soft);
+  border-color: var(--osir-accent-border);
+}
+.setup-model-item label {
+  display: flex;
+  flex: 1;
+  align-items: center;
+  min-width: 0;
+  gap: 8px;
+  cursor: pointer;
+  font-size: 13px;
+}
+.setup-model-item label span {
+  overflow-wrap: anywhere;
+  line-height: 1.35;
+}
+.setup-model-item strong {
+  font-size: 12px;
+  font-weight: 600;
+  white-space: nowrap;
+  color: var(--osir-accent-strong);
+  padding: 0 5px;
+}
+.osir-setup .setup-model-item input[type="checkbox"] {
+  flex: none;
+  width: 15px;
+  height: 15px;
+  min-height: 15px;
+  margin: 0;
+  padding: 0;
+  accent-color: var(--osir-primary);
+}
+.osir-setup .setup-model-item button:last-child,
+.setup-model-item[data-missing="true"] {
+  color: var(--osir-muted);
+}
+.osir-setup .setup-model-item button:disabled {
+  opacity: 0.45;
+}
+.osir-setup .setup-model-item button:last-child:hover:not(:disabled) {
+  color: #b42318;
+  background: #fff1f0;
+}
+.osir-setup .setup-selection {
+  padding: 8px 12px;
+}
+.osir-setup:has(.setup-models) {
+  width: min(756px, 94vw);
+  height: min(574px, 94dvh);
+}
+@media (max-width: 640px) {
+  .setup-model-list,
+  .setup-roles {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .setup-key-row label,
+  .osir-setup .setup-models .setup-row-title {
+    flex-wrap: wrap;
+  }
+}

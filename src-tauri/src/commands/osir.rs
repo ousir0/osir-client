@@ -14,6 +14,10 @@ use std::{
 use tauri::{Emitter, Manager, State};
 use tauri_plugin_opener::OpenerExt;
 
+#[path = "osir_key_group.rs"]
+mod key_group;
+pub use key_group::*;
+
 const SESSION_EVENT: &str = "osir-account-session-changed";
 const STALE: &str = "账户会话已改变，请重新同步";
 const STARTUP_SESSION_RECOVERY_TIMEOUT: Duration = Duration::from_secs(35);
@@ -578,6 +582,7 @@ fn check_connected(auth: &AuthManager, generation: u64) -> Result<String, String
 
 #[derive(Serialize)]
 pub struct KeyModelsReply {
+    group_id: Option<i64>,
     generation: u64,
     models: Vec<crate::services::model_fetch::FetchedModel>,
 }
@@ -640,6 +645,7 @@ pub async fn osir_provider_models(
 /// Fetches only the fixed gateway model catalog. Key bytes never enter IPC/cache.
 #[tauri::command]
 pub async fn osir_account_key_models(
+    refresh: Option<bool>,
     state: State<'_, OsirAccountState>,
     key_id: i64,
     generation: u64,
@@ -661,7 +667,14 @@ pub async fn osir_account_key_models(
     let group_id = key.data.group_id;
     let secret = key.data.into_active_secret().map_err(|e| e.to_string())?;
     let account_origin = state.auth.account_origin();
-    let mut models = crate::services::osir::gateway::models_for_account_key(
+    if refresh == Some(true) {
+        crate::services::osir::gateway::invalidate_account_key(
+            &account_origin,
+            &account_id,
+            key_id,
+        );
+    }
+    let models = crate::services::osir::gateway::models_for_account_key(
         &secret,
         &account_origin,
         &account_id,
@@ -671,14 +684,19 @@ pub async fn osir_account_key_models(
         &state.auth.request_budget(),
     )
     .await?;
-    models.sort_by(|a, b| a.id.cmp(&b.id));
     check_connected(&state.auth, generation)?;
-    Ok(KeyModelsReply { generation, models })
+    Ok(KeyModelsReply {
+        generation,
+        models,
+        group_id,
+    })
 }
 
 /// Save only. Applying the connection remains a separate provider-controller action.
 #[tauri::command]
 pub async fn osir_connect_key(
+    expected_group_id: Option<i64>,
+    claude_roles: Option<crate::services::osir::connection::ClaudeSetupRoles>,
     app: tauri::AppHandle,
     state: State<'_, OsirAccountState>,
     request: crate::services::osir::connection::ConnectionRequest,
@@ -703,6 +721,9 @@ pub async fn osir_connect_key(
         return Err(STALE.into());
     }
     check_connected(&state.auth, request.generation)?;
+    if expected_group_id.is_some_and(|expected| expected != key.data.group_id.unwrap_or(0)) {
+        return Err("密钥分组已更改，请重新选择密钥和模型".into());
+    }
     let id = if app_type == crate::app_config::AppType::Dsh {
         format!("osir-{}", uuid::Uuid::new_v4().simple())
     } else {
@@ -740,6 +761,9 @@ pub async fn osir_connect_key(
     request.validate_catalog(&models)?;
     check_connected(&state.auth, request.generation)?;
     let mut provider = connection::provider_row(&request, id)?;
+    if let Some(roles) = claude_roles {
+        roles.apply(&request, &mut provider)?;
+    }
     let auth = state.auth.clone();
     let generation = request.generation;
     tokio::task::spawn_blocking(move || {
@@ -1006,3 +1030,7 @@ mod tests {
         assert!(state.sync.invalidate(&current, None).is_ok());
     }
 }
+
+#[path = "osir_antigravity.rs"]
+mod antigravity;
+pub use antigravity::*;

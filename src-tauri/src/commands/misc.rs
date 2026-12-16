@@ -19,6 +19,9 @@ mod tool_lifecycle_support;
 #[cfg(target_os = "windows")]
 #[path = "tool_lifecycle_windows.rs"]
 mod tool_lifecycle_windows;
+#[cfg(target_os="macos")]
+#[path="tool_lifecycle_macos.rs"]
+mod tool_lifecycle_macos;
 #[path = "tool_node_requirement.rs"]
 mod tool_node_requirement;
 #[path = "tool_uninstall.rs"]
@@ -390,7 +393,7 @@ pub async fn run_tool_lifecycle_action(
             .await;
     }
     let action = ToolLifecycleAction::from_str(&action)?;
-    #[cfg(target_os = "windows")]
+    #[cfg(any(target_os="windows",target_os="macos"))]
     let mut node_repair = std::collections::HashSet::new();
     if matches!(action, ToolLifecycleAction::Update) {
         for tool in &requested {
@@ -398,6 +401,11 @@ pub async fn run_tool_lifecycle_action(
                 .await
                 .is_err()
             {
+                #[cfg(target_os="macos")]
+                if tool_lifecycle_macos::supports_repair(tool) {
+                    node_repair.insert(*tool);
+                    continue;
+                }
                 #[cfg(target_os = "windows")]
                 if tool_lifecycle_windows::supports_repair(tool) {
                     node_repair.insert(*tool);
@@ -420,6 +428,11 @@ pub async fn run_tool_lifecycle_action(
             // one tool at a time so status/error metadata identifies its action.
             for tool in tools {
                 let target = format!("{tool}_{label}");
+                #[cfg(target_os="macos")]
+                if node_repair.contains(*tool) || tool_lifecycle_macos::preferred_entry(tool).is_some() {
+                    tool_lifecycle_macos::run(tool, &target)?;
+                    continue;
+                }
                 #[cfg(target_os = "windows")]
                 if let Some(result) = tool_lifecycle_windows::run(
                     tool, action, node_repair.contains(*tool), &target
@@ -437,6 +450,11 @@ pub async fn run_tool_lifecycle_action(
                     tool_lifecycle_support::Failure::Failed.message()
                 })?;
                 let result = run_tool_lifecycle_silently(&command_line, &target);
+                #[cfg(target_os="macos")]
+                if tool_lifecycle_macos::supports_repair(tool) && result.as_ref().is_err_and(|e|e.starts_with(tool_lifecycle_support::Failure::Node.code())) {
+                    tool_lifecycle_macos::run(tool,&target)?;
+                    continue;
+                }
                 #[cfg(target_os = "windows")]
                 if result.as_ref().is_err_and(|error| {
                     error.starts_with(tool_lifecycle_support::Failure::Node.code())
@@ -1304,6 +1322,8 @@ fn probe_local_version(
 
         #[cfg(not(target_os = "windows"))]
         {
+            #[cfg(target_os="macos")]
+            if tool_lifecycle_macos::preferred_entry(tool).is_some() {return scan_cli_version(tool);}
             // PATH 第一个命令优先；只有它确实没装(NotFound)才去常见目录兜底扫描。
             match try_get_version(tool) {
                 ShellProbe::NotFound(_) => scan_cli_version(tool),
@@ -1417,6 +1437,8 @@ async fn get_single_tool_version_impl(
     #[cfg(target_os = "windows")]
     let update_blocked_by_node =
         update_blocked_by_node.filter(|_| !tool_lifecycle_windows::supports_repair(tool));
+    #[cfg(target_os="macos")]
+    let update_blocked_by_node=update_blocked_by_node.filter(|_|!tool_lifecycle_macos::supports_repair(tool));
 
     ToolVersion {
         name: tool.to_string(),
@@ -2671,6 +2693,10 @@ fn build_tool_search_paths(tool: &str) -> Vec<std::path::PathBuf> {
     let mut search_paths = IndexSet::new();
     #[cfg(target_os = "windows")]
     tool_lifecycle_windows::append_search_paths(tool, &mut search_paths);
+    #[cfg(target_os="macos")]
+    if let Some(entry)=tool_lifecycle_macos::preferred_entry(tool) {
+        if let Some(dir)=entry.parent(){push_unique_path(&mut search_paths,dir.to_path_buf());}
+    }
     if tool == "kimi" {
         let install_dir = std::env::var_os("KIMI_INSTALL_DIR")
             .filter(|value| !value.is_empty())
@@ -3261,7 +3287,10 @@ fn resolve_path_default(
     deadline: Option<CommandDeadline>,
 ) -> Result<Option<std::path::PathBuf>, String> {
     use std::process::{Command, Stdio};
-
+    #[cfg(target_os="macos")]
+    if let Some(entry)=tool_lifecycle_macos::preferred_entry(tool) {
+        return Ok(Some(std::fs::canonicalize(&entry).unwrap_or(entry)));
+    }
     let shell = std::env::var("SHELL")
         .ok()
         .filter(|s| is_valid_shell(s))

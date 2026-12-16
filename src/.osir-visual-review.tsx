@@ -529,6 +529,7 @@ mockIPC(
                 "dsh",
                 "opencode",
                 "gemini",
+                "agy",
                 "openclaw",
                 "workbuddy",
               ].includes(id) &&
@@ -646,6 +647,21 @@ mockIPC(
           },
         ];
       case "get_providers":
+        if (args.app === "agy")
+          return Object.fromEntries(
+            ["primary", "fast"].map((model) => [
+              `synthetic-agy-${model}`,
+              {
+                id: `synthetic-agy-${model}`,
+                name: model === "primary" ? "日常编程连接" : "备用连接",
+                settingsConfig: {
+                  options: { baseURL: "https://example.invalid/v1" },
+                  config: { model: { name: `synthetic-code-${model}` } },
+                },
+                meta: { apiFormat: "openai_chat" },
+              },
+            ]),
+          );
         if (args.app === "dsh")
           return {
             "synthetic-dsh": {
@@ -726,6 +742,7 @@ mockIPC(
           gatewayTokenConfigured: true,
         };
       case "get_current_provider":
+        if (args.app === "agy") return "synthetic-agy-primary";
         if (args.app === "dsh") return "synthetic-dsh";
         return args.app === "claude"
           ? provider.id

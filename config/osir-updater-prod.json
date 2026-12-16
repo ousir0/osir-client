@@ -4,5 +4,5 @@
   "pubkey": "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IDhGMzkyQUZBNzAwQ0VEQzcKUldUSDdReHcraW81anhGajdiVzVzMnBaRXFsdUx6bHJhNjFDWVprckFYR0JRRkVBUm5EWGlUSW0K",
   "endpoint": "https://osirclaw.com/api/v1/osir-client/updater/prod.json",
   "downloadBaseUrl": "https://osirclaw.com/client-release/",
-  "notes": "修复 Codex 模型选择器混入旧模型的问题，同一供应商的模型现在连续显示。获取模型时按最新目录更新顺序，新增对话模型默认勾选。更新后请重新打开已运行的 Codex。"
+  "notes": "登录后可用右上角的“快速配置”安装或更新工具、选择密钥和配置模型。已有密钥可以切换分组，同一密钥在其他工具中的可用模型和计费也会随之变化。\n\n改进 Codex 和 WorkBuddy 下载与安装，修复部分旧版数据升级、连接状态误报和配置保存问题。正在使用的供应商也可以确认后删除。\n\nOSIR Anywhere 已停止服务。更新前请保存工作，更新后重新打开正在使用的工具。"
 }

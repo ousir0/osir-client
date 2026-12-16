@@ -23,6 +23,8 @@ import {
 import { toast } from "@/lib/toast";
 import { SupportedToolIcon } from "./SupportedToolIcon";
 import { CodexDesktopPanel } from "./CodexDesktopPanel";
+import { AntigravitySetup } from "./AntigravitySetup";
+import { WorkBuddyInstaller } from "./WorkBuddyInstaller";
 import { WorkBuddyModelSetup } from "./WorkBuddyModelSetup";
 import { type ToolId } from "./providerConfig";
 import { connectionError } from "./errors";
@@ -398,11 +400,16 @@ export function OsirToolsHub({
                               onBusyChange={onConfigurationBusyChange}
                               onDirtyChange={onDraftChange}
                             />
+                          ) : known && info.status === "not_installed" ? (
+                            <WorkBuddyInstaller
+                              onExternal={downloadWorkBuddy}
+                              info={info}
+                              disabled={!desktop || working}
+                              onBusy={onConfigurationBusyChange}
+                            />
                           ) : (
                             <>
-                              <p>
-                                下载安装 WorkBuddy 后，重新检测即可配置模型。
-                              </p>
+                              <p>暂时无法确认安装状态，请重新检测。</p>
                               <button
                                 disabled={working}
                                 onClick={() => void downloadWorkBuddy()}
@@ -423,14 +430,12 @@ export function OsirToolsHub({
                                   {info.path}
                                 </p>
                               )}
-                              <p>版本更新请在 WorkBuddy 中检查。</p>
-                              <button
-                                disabled={working}
-                                onClick={() => void downloadWorkBuddy()}
-                              >
-                                <ExternalLink size={14} />
-                                官方下载
-                              </button>
+                              <WorkBuddyInstaller
+                                onExternal={downloadWorkBuddy}
+                                info={info}
+                                disabled={!desktop || working || draft}
+                                onBusy={onConfigurationBusyChange}
+                              />
                             </details>
                           )}
                         </div>
@@ -483,6 +488,16 @@ export function OsirToolsHub({
                 </article>
               );
             })}
+          {!selectedTool &&
+            desktop &&
+            filter === "all" &&
+            /Mac/.test(navigator.platform) && (
+              <article className="osir-supported-tool">
+                <div className="osir-supported-tool-detail">
+                  <AntigravitySetup onBusyChange={onConfigurationBusyChange} />
+                </div>
+              </article>
+            )}
         </div>
         {filter !== "all" &&
           tools.data &&

@@ -501,6 +501,51 @@ impl Database {
         Ok(())
     }
 
+    /// Keep an explicitly emptied list empty across startup. Deleting the
+    /// device pointer must not activate another stale database fallback.
+    pub(crate) fn delete_confirmed_provider(
+        &self,
+        app_type: &str,
+        id: &str,
+        clear_pointer: bool,
+    ) -> Result<(), AppError> {
+        let mut conn = lock_conn!(self.conn);
+        let fail = |e: rusqlite::Error| AppError::Database(e.to_string());
+        let tx = conn.transaction().map_err(fail)?;
+        let removed:Option<(String,String)>=tx.query_row(
+            "DELETE FROM providers WHERE app_type=?1 AND id=?2 RETURNING COALESCE(meta,'{}'),COALESCE(settings_config,'{}')",
+            params![app_type,id],|r|Ok((r.get(0)?,r.get(1)?))
+        ).optional().map_err(fail)?;
+        let Some((meta, settings)) = removed else {
+            return Err(AppError::Message("供应商已变化，请刷新列表。".into()));
+        };
+        let vault = crate::services::osir::managed::vault().ok();
+        crate::services::osir::key_vault::retire_deleted_binding(
+            &tx,
+            app_type,
+            id,
+            &meta,
+            vault.as_ref(),
+        )
+        .map_err(fail)?;
+        if app_type == "dsh" {
+            crate::services::osir::dsh::retire_deleted_key(&tx, &settings).map_err(fail)?;
+        }
+        if clear_pointer {
+            tx.execute(
+                "UPDATE providers SET is_current=0 WHERE app_type=?1",
+                [app_type],
+            )
+            .map_err(fail)?;
+        }
+        if app_type == "codex" {
+            crate::services::osir::image_binding::clear_removed_provider(&tx, id).map_err(fail)?;
+        }
+        tx.execute("INSERT OR REPLACE INTO settings (key,value) SELECT ?1,'1' WHERE NOT EXISTS(SELECT 1 FROM providers WHERE app_type=?2)",
+                   params![format!("osir.skip_startup_import.{app_type}"),app_type]).map_err(fail)?;
+        tx.commit().map_err(fail)
+    }
+
     pub fn set_current_provider(&self, app_type: &str, id: &str) -> Result<(), AppError> {
         let mut conn = lock_conn!(self.conn);
         let tx = conn

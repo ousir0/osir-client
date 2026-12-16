@@ -7,6 +7,26 @@ use indexmap::IndexMap;
 use rusqlite::{params, OptionalExtension};
 use serde_json::{json, Value};
 const SERVICE: &str = "osir.dsh.model-key.v1";
+pub(crate) fn retire_deleted_key(
+    tx: &rusqlite::Transaction<'_>,
+    settings: &str,
+) -> rusqlite::Result<()> {
+    let Ok(doc) = serde_json::from_str::<Value>(settings) else {
+        return Ok(());
+    };
+    let Some(reference) = doc.get("_osirDshKey").and_then(Value::as_str) else {
+        return Ok(());
+    };
+    if !uuid::Uuid::parse_str(reference)
+        .is_ok_and(|id| id.get_version_num() == 4 && id.to_string() == reference)
+    {
+        return Ok(());
+    }
+    tx.execute("UPDATE osir_model_credentials SET payload=NULL WHERE service=?1 AND account=?2 AND
+        NOT EXISTS (SELECT 1 FROM providers WHERE app_type='dsh' AND CASE WHEN json_valid(settings_config)
+        THEN json_extract(settings_config,'$._osirDshKey')=?2 ELSE 1 END)",params![SERVICE, reference])?;
+    Ok(())
+}
 fn unavailable() -> AppError {
     AppError::Config("DeepSeek Harness 连接暂不可用，请重新读取配置".into())
 }
@@ -242,6 +262,17 @@ mod tests {
             materialize(&db, &saved).unwrap().settings_config["options"]["apiKey"],
             "restored-key"
         );
+    }
+    #[test]
+    fn deleting_dsh_credential_preserves_other_providers() {
+        let db = Database::memory().unwrap();
+        save_row(&db, &row("a")).unwrap();
+        save_row(&db, &row("b")).unwrap();
+        let saved = db.get_provider_by_id("a", "dsh").unwrap().unwrap();
+        db.delete_confirmed_provider("dsh", "a", false).unwrap();
+        assert!(materialize(&db, &saved).is_err());
+        let retained = db.get_provider_by_id("b", "dsh").unwrap().unwrap();
+        assert!(materialize(&db, &retained).is_ok());
     }
     #[test]
     fn dsh_saved_model_lookup_rejects_changed_endpoint_or_protocol() {

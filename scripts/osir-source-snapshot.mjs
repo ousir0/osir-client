@@ -45,6 +45,7 @@ export function validateSnapshotPath(relative) {
         (part) =>
           part === ".." ||
           part === ".git" ||
+          part === ".DS_Store" ||
           part === "node_modules" ||
           part === ".osir-dev-home",
       ),

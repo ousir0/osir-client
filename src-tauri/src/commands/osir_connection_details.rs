@@ -23,7 +23,7 @@ use tauri::State;
 const STALE: &str = "账户会话已改变，请重新打开连接配置";
 const RELOAD: &str = "连接配置已改变或不可用，请刷新后重新打开";
 const UNAVAILABLE: &str = "账户密钥信息读取失败，请稍后重试";
-const RESOURCE: &str = "connection_key_metadata";
+pub(super) const RESOURCE: &str = "connection_key_metadata";
 const METADATA_TTL: Duration = Duration::from_secs(180);
 
 #[derive(Clone, PartialEq, Eq)]
@@ -54,6 +54,7 @@ fn tool_kind(tool: &str) -> Result<(AppType, KeyTool), String> {
         "opencode" => Ok((AppType::OpenCode, KeyTool::OpenCode)),
         "dsh" => Ok((AppType::Dsh, KeyTool::DeepseekHarness)),
         "gemini" => Ok((AppType::Gemini, KeyTool::GeminiCli)),
+        "agy" => Ok((AppType::Agy, KeyTool::AntigravityCli)),
         _ => Err(RELOAD.into()),
     }
 }
@@ -480,6 +481,7 @@ mod tests {
             generation,
             recovery: SessionRecovery::Idle,
             can_create_keys: false,
+            can_change_key_group: false,
             profile: id.map(|id| AccountProfile {
                 id,
                 email: String::new(),

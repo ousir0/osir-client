@@ -470,7 +470,10 @@ pub fn commit_target(
                 .and_then(serde_json::Value::as_str)
                 .ok_or_else(|| AppError::Config("DeepSeek Harness 恢复记录无效".into()))?;
             if removal.get("delete").and_then(serde_json::Value::as_bool) == Some(true) {
-                db.delete_provider(app, id)?;
+                // Recovery can replay the already committed deletion.
+                if db.get_provider_by_id(id, app)?.is_some() {
+                    db.delete_confirmed_provider(app, id, false)?;
+                }
             } else if let Some(mut row) = db.get_provider_by_id(id, app)? {
                 row.meta
                     .get_or_insert_with(Default::default)

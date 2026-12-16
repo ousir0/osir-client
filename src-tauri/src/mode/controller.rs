@@ -627,10 +627,17 @@ async fn write_proxy_with_native(
                 .await
                 .map_err(err)?;
             let planned = codex_direct::plan(&state.db, &owner, &spec, &prepared).map_err(err)?;
-            let snapshot_ready = planned.contract.codex_catalog_digest.as_ref().is_none_or(|digest| {
-                super::codex_catalog::read_verified(&DeviceStore::for_device(), digest).is_ok()
-            });
-            let unchanged = !force && snapshot_ready && live_now.has_contract(&planned.contract.key);
+            let snapshot_ready =
+                planned
+                    .contract
+                    .codex_catalog_digest
+                    .as_ref()
+                    .is_none_or(|digest| {
+                        super::codex_catalog::read_verified(&DeviceStore::for_device(), digest)
+                            .is_ok()
+                    });
+            let unchanged =
+                !force && snapshot_ready && live_now.has_contract(&planned.contract.key);
             target.contract = Some(planned.contract.clone());
             let pending = planned.pending(pending(target));
             if unchanged {
@@ -700,6 +707,17 @@ fn write_direct(
         return Ok(());
     }
     let direct = direct_provider(state, app)?;
+    write_direct_target(state, app, op_name, live_now, target, direct)
+}
+
+fn write_direct_target(
+    state: &AppState,
+    app: &AppType,
+    op_name: &str,
+    live_now: &LiveNow,
+    target: ModeState,
+    direct: Option<Provider>,
+) -> Result<(), String> {
     let pending_target = PendingTarget::mode(target);
     let attached = matches!(live_now, LiveNow::Proxy { .. });
     if attached {
@@ -912,6 +930,56 @@ pub(crate) fn lock_settled_blocking(
         return Ok(None);
     }
     futures::executor::block_on(lock_settled(state, app)).map(Some)
+}
+
+/// The caller owns the switch lock. Release only this provider's role.
+/// A legacy import with no evidence of a live write is just a local card.
+pub(crate) fn prepare_confirmed_deletion_locked(
+    state: &AppState,
+    app: &AppType,
+    id: &str,
+) -> Result<bool, String> {
+    let direct = current::provider_for(&state.db, app, Purpose::Direct)
+        .map_err(err)?
+        .as_deref()
+        == Some(id);
+    if !app.has_route_mode() {
+        return Ok(direct);
+    }
+    let mode = super::state::mode_state(&DeviceStore::for_device(), app.as_str()).map_err(err)?;
+    let routed = mode.routes_to(id);
+    let clear_route = mode.proxy_route.as_deref() == Some(id);
+    if routed || (direct && !mode.is_proxy()) {
+        let target = ModeState {
+            mode: Some(Mode::Direct),
+            attached: false,
+            proxy_route: if clear_route {
+                None
+            } else {
+                mode.proxy_route.clone()
+            },
+            contract: None,
+        };
+        if !native_restore::restore_before_removal(state, app, &target)? {
+            if mode.attached {
+                // Never write the provider being removed back into a tool.
+                let live = LiveNow::of(state, app, &mode)?;
+                write_direct_target(state, app, op::EXIT, &live, target, None)?;
+            } else {
+                commit_state(state, app, &PendingTarget::mode(target))?;
+            }
+        }
+    } else if clear_route {
+        commit_state(
+            state,
+            app,
+            &PendingTarget::mode(ModeState {
+                proxy_route: None,
+                ..mode
+            }),
+        )?;
+    }
+    Ok(direct)
 }
 
 /// 进入代理模式。`stack_mode` 为真是 Stack 模式（界面上和路由模式二选一，见
@@ -1263,48 +1331,6 @@ pub async fn connection_mode(
             .map_err(|_| "OpenCode 连接状态读取失败".to_string());
     }
     connection_mode_locked(state, app)
-}
-
-/// Return only verified connection metadata; pending or unverified state is
-/// deliberately unknown, not proof of an unconfigured runtime.
-pub(crate) async fn anywhere_codex_connection(
-    state: &AppState,
-) -> Result<(Option<bool>, &'static str, Option<bool>), String> {
-    let app = AppType::Codex;
-    let _guard = state.proxy_service.lock_switch_for_app(app.as_str()).await;
-    let view = connection_mode_locked(state, &app)?;
-    if !matches!(view.mode, "native" | "api_key") {
-        // Only an unambiguously absent configuration is "not configured".
-        // Malformed/unreadable/pending state remains unknown, without repair.
-        let root = crate::codex_config::get_codex_config_dir();
-        let absent = [root.join("config.toml"), root.join("auth.json")]
-            .iter()
-            .all(|path| matches!(std::fs::symlink_metadata(path), Err(e) if e.kind() == std::io::ErrorKind::NotFound));
-        let pending = super::state::identity_snapshot(&DeviceStore::for_device())
-            .map_err(|_| "连接方式状态读取失败".to_string())?
-            .apps
-            .get(app.as_str())
-            .is_some_and(|saved| saved.pending.is_some());
-        if absent && !pending {
-            return Ok((Some(false), "unavailable", None));
-        }
-        return Ok((None, "unavailable", None));
-    }
-    let snapshot = super::state::identity_snapshot(&DeviceStore::for_device())
-        .map_err(|_| "连接方式状态读取失败".to_string())?;
-    let proxy = snapshot.apps.get(app.as_str()).is_some_and(|saved| {
-        let mode = saved.mode_state();
-        mode.is_proxy() && mode.attached
-    });
-    Ok((
-        Some(true),
-        if proxy { "proxy" } else { "direct" },
-        if proxy {
-            Some(state.proxy_service.is_running().await)
-        } else {
-            None
-        },
-    ))
 }
 
 pub async fn set_connection_mode(
@@ -4573,71 +4599,6 @@ mod mode_tests {
 
     #[tokio::test]
     #[serial]
-    async fn anywhere_codex_metadata_is_read_only_and_pending_is_unknown() {
-        let _home = Home::new();
-        let relay = codex_row("anywhere-fixture", "https://fixture.invalid/v1", "");
-        seed_codex(
-            relay.settings_config["config"].as_str().unwrap(),
-            Some(&relay.settings_config["auth"]),
-        );
-        let state = state_with(AppType::Codex, &[relay], "anywhere-fixture").await;
-        let config_before = fs::read(codex_config_path()).unwrap();
-        let auth_path = crate::codex_config::get_codex_auth_path();
-        let auth_before = fs::read(&auth_path).unwrap();
-        assert_eq!(
-            anywhere_codex_connection(&state).await.unwrap(),
-            (Some(true), "direct", None)
-        );
-        let store = DeviceStore::for_device();
-        super::super::state::set_pending(
-            &store,
-            "codex",
-            Some(super::super::state::Pending {
-                op: "anywhere-fixture".into(),
-                files: vec![],
-                published: false,
-                target: PendingTarget::default(),
-            }),
-        )
-        .unwrap();
-        let journal = fs::read(store.state_path()).unwrap();
-        assert_eq!(
-            anywhere_codex_connection(&state).await.unwrap(),
-            (None, "unavailable", None)
-        );
-        assert_eq!(fs::read(store.state_path()).unwrap(), journal);
-        assert_eq!(fs::read(codex_config_path()).unwrap(), config_before);
-        assert_eq!(fs::read(&auth_path).unwrap(), auth_before);
-        fs::write(store.state_path(), "{broken").unwrap();
-        assert!(anywhere_codex_connection(&state).await.is_err());
-        assert_eq!(fs::read(store.state_path()).unwrap(), b"{broken");
-    }
-
-    #[tokio::test]
-    #[serial]
-    async fn anywhere_codex_metadata_distinguishes_absence_from_malformed_config() {
-        let _home = Home::new();
-        let state = state_with(AppType::Codex, &[], "missing").await;
-        assert_eq!(
-            anywhere_codex_connection(&state).await.unwrap(),
-            (Some(false), "unavailable", None)
-        );
-        let root = crate::codex_config::get_codex_config_dir();
-        assert!(!root.exists(), "read must not create configuration");
-        fs::create_dir_all(&root).unwrap();
-        fs::write(root.join("config.toml"), "not-valid-toml = [").unwrap();
-        assert_eq!(
-            anywhere_codex_connection(&state).await.unwrap(),
-            (None, "unavailable", None)
-        );
-        assert_eq!(
-            fs::read(root.join("config.toml")).unwrap(),
-            b"not-valid-toml = ["
-        );
-    }
-
-    #[tokio::test]
-    #[serial]
     async fn u1_missing_native_target_never_creates_official_seed() {
         let _home = Home::new();
         let relay = codex_row("legacy-osir", "https://api.osirclaw.com/v1", "");
@@ -4888,6 +4849,91 @@ mod mode_tests {
                 .is_none());
             u1_stop_proxy_if_running(&state).await;
         }
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn confirmed_removal_releases_active_route_restores_user_files_and_keeps_empty_list() {
+        for app in [AppType::Claude, AppType::Codex, AppType::Gemini] {
+            let _home = Home::new();
+            let (row, originals) = u1_native_fixture(&app);
+            let state = state_with(app.clone(), &[row.clone()], "no-local-default").await;
+            set_connection_mode(
+                &state,
+                &app,
+                "api_key",
+                Some(&row.id),
+                app == AppType::Codex,
+            )
+            .await
+            .unwrap();
+            assert!(current::is_referenced(&state.db, &app, &row.id).unwrap());
+            assert!(
+                crate::services::ProviderService::delete(&state, app.clone(), &row.id).is_err()
+            );
+            crate::services::ProviderService::delete_confirmed(&state, app.clone(), &row.id)
+                .unwrap();
+            assert!(state
+                .db
+                .get_provider_by_id(&row.id, app.as_str())
+                .unwrap()
+                .is_none());
+            assert!(
+                !crate::services::provider::should_import_default_config_on_startup(&state, &app)
+                    .unwrap()
+            );
+            assert!(!mode(&app).attached);
+            assert!(mode(&app).proxy_route.is_none());
+            assert!(!super::stack::is_member(&app, &row.id).unwrap());
+            u1_assert_originals(&originals);
+            u1_stop_proxy_if_running(&state).await;
+        }
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn confirmed_removal_of_legacy_direct_row_never_overwrites_native_files_or_selects_another(
+    ) {
+        let _home = Home::new();
+        let app = AppType::Claude;
+        let (row, originals) = u1_native_fixture(&app);
+        let other = claude("other", "https://other.invalid", json!({}));
+        let state = state_with(app.clone(), &[row.clone(), other.clone()], &row.id).await;
+        crate::services::ProviderService::delete_confirmed(&state, app.clone(), &row.id).unwrap();
+        assert!(current::provider_for(&state.db, &app, Purpose::Direct)
+            .unwrap()
+            .is_none());
+        assert!(state
+            .db
+            .get_provider_by_id(&other.id, app.as_str())
+            .unwrap()
+            .is_some());
+        u1_assert_originals(&originals);
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn confirmed_removal_detects_external_edits_before_detaching() {
+        let _home = Home::new();
+        let app = AppType::Claude;
+        let (row, _) = u1_native_fixture(&app);
+        let state = state_with(app.clone(), &[row.clone()], "no-local-default").await;
+        set_connection_mode(&state, &app, "api_key", Some(&row.id), false)
+            .await
+            .unwrap();
+        let external = br#"{ "permissions": {"allow":["Read"]} }"#;
+        fs::write(settings_path(), external).unwrap();
+        assert!(
+            crate::services::ProviderService::delete_confirmed(&state, app.clone(), &row.id)
+                .is_err()
+        );
+        assert_eq!(fs::read(settings_path()).unwrap(), external);
+        assert!(state
+            .db
+            .get_provider_by_id(&row.id, app.as_str())
+            .unwrap()
+            .is_some());
+        u1_stop_proxy_if_running(&state).await;
     }
 
     fn u1_native_fixture(app: &AppType) -> (Provider, Vec<(std::path::PathBuf, Vec<u8>)>) {
@@ -9163,7 +9209,8 @@ model_provider = "c"
         let original_config = "model = \"native-fixture\"\nmodel_catalog_json = \"native.json\"\n";
         let original_catalog = br#"{"models":[{"slug":"unrelated-native-backup"}]}"#;
         let mut login = chatgpt_login("fixture-workspace");
-        login["tokens"]["id_token"] = json!(crate::codex_config::test_codex_id_token("fixture-user"));
+        login["tokens"]["id_token"] =
+            json!(crate::codex_config::test_codex_id_token("fixture-user"));
         seed_codex(original_config, Some(&login));
         fs::write(&catalog_path, original_catalog).unwrap();
         let mut rows = codex_stack_rows();
@@ -9171,20 +9218,37 @@ model_provider = "c"
             json!({"models":[{"model":"gpt-newer"},{"model":"gpt-a"}]});
         rows[1].sort_index = Some(1);
         rows[1].settings_config["modelCatalog"]["models"]
-            .as_array_mut().unwrap().insert(0, json!({"model":"deepseek-newer"}));
+            .as_array_mut()
+            .unwrap()
+            .insert(0, json!({"model":"deepseek-newer"}));
         let state = state_with(app.clone(), &rows, "missing-native-row").await;
         state::update(&store, |state| {
-            state.apps.entry("codex".into()).or_default().stack.managed_identity_required = true;
-        }).unwrap();
+            state
+                .apps
+                .entry("codex".into())
+                .or_default()
+                .stack
+                .managed_identity_required = true;
+        })
+        .unwrap();
         assert!(native_restore::local_configuration(&app).is_some());
-        set_connection_mode(&state, &app, "api_key", Some("a"), true).await.unwrap();
+        set_connection_mode(&state, &app, "api_key", Some("a"), true)
+            .await
+            .unwrap();
         set_codex_member(&state, "deepseek", true).await;
         assert!(native_restore::has_record(&app).unwrap());
         let published = codex_catalog();
         let rows = published["models"].as_array().unwrap();
         assert_eq!(
-            rows.iter().map(|row| row["slug"].as_str().unwrap()).collect::<Vec<_>>(),
-            ["ccs-deepseek/deepseek-newer", "ccs-deepseek/deepseek-v4-pro", "ccs-a/gpt-newer", "ccs-a/gpt-a"],
+            rows.iter()
+                .map(|row| row["slug"].as_str().unwrap())
+                .collect::<Vec<_>>(),
+            [
+                "ccs-deepseek/deepseek-newer",
+                "ccs-deepseek/deepseek-v4-pro",
+                "ccs-a/gpt-newer",
+                "ccs-a/gpt-a"
+            ],
         );
         for (index, row) in rows.iter().enumerate() {
             assert_eq!(row["priority"], index + 1);
@@ -9194,8 +9258,16 @@ model_provider = "c"
         // The previous release stored a native restore record but no snapshot.
         fs::remove_file(store.file(crate::mode::codex_catalog::SNAPSHOT_FILENAME)).unwrap();
         state::update(&store, |state| {
-            state.apps.get_mut("codex").unwrap().contract.as_mut().unwrap().codex_catalog_digest = None;
-        }).unwrap();
+            state
+                .apps
+                .get_mut("codex")
+                .unwrap()
+                .contract
+                .as_mut()
+                .unwrap()
+                .codex_catalog_digest = None;
+        })
+        .unwrap();
         let pollution = br#"{"models":[{"slug":"unrelated-external-model"}]}"#;
         fs::write(&catalog_path, pollution).unwrap();
         assert!(crate::mode::codex_catalog::active_catalog(&store).is_err());
@@ -9206,19 +9278,30 @@ model_provider = "c"
         assert!(native_restore::has_record(&app).unwrap());
 
         fs::write(&catalog_path, pollution).unwrap();
-        assert_eq!(crate::mode::codex_catalog::active_catalog(&store).unwrap(), Some(published.clone()));
+        assert_eq!(
+            crate::mode::codex_catalog::active_catalog(&store).unwrap(),
+            Some(published.clone())
+        );
         let custom_config = codex_text().replace("cc-switch-model-catalog.json", "native.json");
         fs::write(codex_config_path(), &custom_config).unwrap();
         assert!(!crate::mode::codex_catalog::repair(&store).unwrap());
         assert_eq!(fs::read(&catalog_path).unwrap(), pollution);
         assert!(crate::mode::codex_catalog::active_catalog(&store).is_err());
-        assert!(set_connection_mode(&state, &app, "native", None, false).await.is_err());
+        assert!(set_connection_mode(&state, &app, "native", None, false)
+            .await
+            .is_err());
         assert_eq!(codex_text(), custom_config);
-        fs::write(codex_config_path(), custom_config.replace("native.json", "cc-switch-model-catalog.json")).unwrap();
+        fs::write(
+            codex_config_path(),
+            custom_config.replace("native.json", "cc-switch-model-catalog.json"),
+        )
+        .unwrap();
 
         assert!(crate::mode::codex_catalog::repair(&store).unwrap());
         assert_eq!(codex_catalog(), published);
-        set_connection_mode(&state, &app, "native", None, false).await.unwrap();
+        set_connection_mode(&state, &app, "native", None, false)
+            .await
+            .unwrap();
         assert_eq!(codex_text(), original_config);
         assert_eq!(fs::read(&catalog_path).unwrap(), original_catalog);
         assert!(!crate::mode::codex_catalog::repair(&store).unwrap());

@@ -1,3 +1,4 @@
+import { createPortal } from "react-dom";
 import {
   useCallback,
   useEffect,
@@ -12,15 +13,25 @@ import type { Provider } from "@/types";
 import { useAccountResource, useAccountSession } from "./accountApi";
 import {
   isCodexConversationModel,
+  isAgyGatewayModel,
   type ConnectionToolId,
 } from "./providerConfig";
 import { AccountKeyCreation } from "./AccountKeyCreation";
 import { KeyRound } from "lucide-react";
 import { OsirTabs } from "./OsirTabs";
 import { connectionError } from "./errors";
-import { defaultConnectionModel } from "./modelDefaults";
+import {
+  groupFit,
+  setupNames,
+  setupModel,
+  recommendedModel,
+  type SetupGroup,
+} from "./setupCompatibility";
+import { saveWorkBuddyModel } from "./setupChecks";
 
-type AccountKey = {
+import { SetupKeyGroup } from "./SetupKeyGroup";
+import { SetupModels, modelChoice, newModelDraft } from "./SetupModels";
+export type AccountKey = {
   id: number;
   name: string;
   masked_key: string;
@@ -52,11 +63,24 @@ function keyGroup(key: AccountKey) {
 }
 
 type AccountConnectionProps = {
+  guided?: {
+    modelStep: boolean;
+    footer: HTMLElement | null;
+    next: () => void;
+    onGroupEdit?: (editing: boolean) => void;
+  };
+  onCreationDirty?: (dirty: boolean) => void;
+  onGuidedSave?: (
+    providerId: string,
+    keyId: number,
+    model: string,
+    models: string[],
+  ) => void;
   active?: boolean;
   reconnectName?: string;
   replacementProvider?: Provider;
   onCancel?: () => void;
-  tool: ConnectionToolId;
+  tool: ConnectionToolId | "workbuddy";
   preview: boolean;
   onSaved: (provider: Provider) => void;
   onBusy: (busy: boolean) => void;
@@ -77,6 +101,9 @@ export function AccountConnection(props: AccountConnectionProps) {
 }
 
 function AccountConnectionForm({
+  guided,
+  onCreationDirty,
+  onGuidedSave,
   active = true,
   tool,
   preview,
@@ -98,6 +125,7 @@ function AccountConnectionForm({
   const [search, setSearch] = useState("");
   const [keyTab, setKeyTab] = useState("existing");
   const keyListId = useId();
+  const modelStep = guided?.modelStep ?? true;
   const connectionRef = useRef<HTMLDivElement>(null);
   const keyListRef = useRef<HTMLDivElement>(null);
   // Let short lists determine the form height. Only constrain a longer list
@@ -137,11 +165,21 @@ function AccountConnectionForm({
   const [name, setName] = useState(initialName);
   const [hideAggregationName, setHideAggregationName] = useState(true);
   const [acknowledged, setAcknowledged] = useState(false);
+  const [modelSearch, setModelSearch] = useState("");
   const [model, setModel] = useState("");
   const [models, setModels] = useState<string[]>([]);
   const [modelCatalogState, setModelCatalogState] = useState<
     "idle" | "loading" | "loaded" | "failed"
   >("idle");
+  const [draft, setDraft] = useState(newModelDraft);
+  const [changingGroup, setChangingGroup] = useState<AccountKey>();
+  const onGroupEdit = guided?.onGroupEdit;
+  useLayoutEffect(() => {
+    onGroupEdit?.(!!changingGroup);
+    return () => onGroupEdit?.(false);
+  }, [changingGroup, onGroupEdit]);
+  const [groupNotice, setGroupNotice] = useState("");
+  const choice = modelChoice(tool, models, model, draft);
   const [modelRevision, setModelRevision] = useState(0);
   const dirtyCallback = useRef(onDirtyChange);
   dirtyCallback.current = onDirtyChange;
@@ -192,6 +230,11 @@ function AccountConnectionForm({
     };
   }, [onBusy]);
   function resetSelection() {
+    setChangingGroup(undefined);
+    setGroupNotice("");
+    setDraft(newModelDraft());
+    setModelRevision(0);
+    setModelSearch("");
     setKeyId(undefined);
     setModel("");
     setModels([]);
@@ -215,19 +258,80 @@ function AccountConnectionForm({
   }
   const keyPage =
     keys.data?.generation === generation ? keys.data?.data : undefined;
+  const groups = useAccountResource<SetupGroup[]>(
+    "groups",
+    {},
+    !!guided && active && !preview,
+  );
+  const guidedGroups =
+    groups.data?.generation === generation ? groups.data?.data : undefined;
+  const groupOf = (key: AccountKey) =>
+    guidedGroups?.find((g) => g.id === key.group_id);
+  const compatible = (key: AccountKey) => !guided || !keyAvailability(key);
+  const initialized = useRef(false);
+  useEffect(() => {
+    if (
+      !guided ||
+      initialized.current ||
+      groups.isFetching ||
+      groups.isError ||
+      !keyPage ||
+      keys.isFetching ||
+      keys.isError ||
+      search ||
+      page !== 1 ||
+      keyId !== undefined ||
+      keyTab !== "existing"
+    )
+      return;
+    initialized.current = true;
+    const matches = keyPage.items.filter(compatible);
+    if (
+      keyPage.total === keyPage.items.length &&
+      !matches.length &&
+      session.data?.canCreateKeys
+    )
+      setKeyTab("create");
+    else if (keyPage.total === keyPage.items.length && matches.length === 1)
+      setKeyId(matches[0].id);
+  }, [
+    guided,
+    keyPage,
+    groups.isFetching,
+    groups.isError,
+    guidedGroups,
+    tool,
+    keys.isFetching,
+    keys.isError,
+    search,
+    page,
+    keyId,
+    keyTab,
+    session.data?.canCreateKeys,
+  ]);
   const pageKeys = keyPage?.items ?? [];
   const allKeys =
     createdKey && !pageKeys.some((key) => key.id === createdKey.id)
       ? [createdKey, ...pageKeys]
       : pageKeys;
-  const selected = allKeys.find((key) => key.id === keyId);
+  const choices = allKeys.filter(compatible);
+  if (guided)
+    choices.sort(
+      (a, b) =>
+        Number(groupFit(tool, groupOf(b)) === "preferred") -
+        Number(groupFit(tool, groupOf(a)) === "preferred"),
+    );
+  const selected = choices.find((key) => key.id === keyId);
   const usable =
     selected !== undefined &&
+    (!guided || groupFit(tool, groupOf(selected)) !== "blocked") &&
+    (!guided || (!groups.isError && !groups.isFetching)) &&
     keyAvailability(selected, previousKeyId, previousGroupId) === null;
   useEffect(() => {
     if (
       !active ||
       preview ||
+      !modelStep ||
       keyTab !== "existing" ||
       creating ||
       keys.isFetching ||
@@ -251,18 +355,35 @@ function AccountConnectionForm({
         const result = await invoke<{
           generation: number;
           models: { id: string }[];
-        }>("osir_account_key_models", { keyId, generation });
+          group_id?: number | null;
+        }>("osir_account_key_models", {
+          keyId,
+          generation,
+          ...(modelRevision > 0 ? { refresh: true } : {}),
+        });
         if (!current()) return;
         if (result.generation !== generation) throw new Error("账户已变化");
+        if (
+          guided &&
+          result.group_id !== undefined &&
+          result.group_id !== selected?.group_id
+        ) {
+          setModelCatalogState("failed");
+          setError("分组已更改，请返回上一步刷新密钥。");
+          return;
+        }
         const ids = [
           ...new Set(
             result.models
-              .filter(
-                (entry) =>
-                  (tool !== "codex" &&
-                    tool !== "claude-desktop" &&
-                    tool !== "dsh") ||
-                  isCodexConversationModel(entry.id, entry),
+              .filter((entry) =>
+                guided
+                  ? setupModel(tool, entry)
+                  : tool === "agy"
+                    ? isAgyGatewayModel(entry.id, entry)
+                    : (tool !== "codex" &&
+                        tool !== "claude-desktop" &&
+                        tool !== "dsh") ||
+                      isCodexConversationModel(entry.id, entry),
               )
               .map((entry) => entry.id)
               .filter(Boolean),
@@ -270,10 +391,32 @@ function AccountConnectionForm({
         ];
         setModels(ids);
         setModelCatalogState("loaded");
-        setModel((previous) => defaultConnectionModel(tool, ids, previous));
+        const limit =
+          tool === "workbuddy" ? 50 : tool === "claude-desktop" ? 200 : 1000;
+        const visible = ids.filter((id) => !draft.removed.includes(id));
+        const eligible = visible.filter((id) => !draft.excluded.includes(id));
+        const next =
+          recommendedModel(tool, eligible, model) ||
+          recommendedModel(tool, visible);
+        setModel(next);
+        if (guided) {
+          const allowed =
+            tool === "workbuddy"
+              ? eligible.slice(0, limit)
+              : [next, ...eligible.filter((id) => id !== next)].slice(0, limit);
+          setDraft((old) => ({
+            ...old,
+            previous: Array.from(new Set([...old.previous, ...ids])),
+            excluded: ids.filter(
+              (id) => !allowed.includes(id) && !old.removed.includes(id),
+            ),
+          }));
+        }
         if (!ids.length)
           setError(
-            "此密钥所属分组没有返回可用模型，请检查密钥状态和分组权限后重试。",
+            guided
+              ? "这个分组没有适合当前工具的对话模型，请更换密钥或分组。"
+              : "此密钥所属分组没有返回可用模型，请检查密钥状态和分组权限后重试。",
           );
       } catch {
         if (!current()) return;
@@ -287,6 +430,7 @@ function AccountConnectionForm({
   }, [
     active,
     preview,
+    modelStep,
     keyTab,
     creating,
     keys.isFetching,
@@ -297,11 +441,13 @@ function AccountConnectionForm({
     keyId,
     usable,
     modelRevision,
+    selected?.group_id,
     tool,
   ]);
   async function saveConnection() {
     if (
       !active ||
+      !modelStep ||
       keyTab !== "existing" ||
       preview ||
       creating ||
@@ -312,7 +458,7 @@ function AccountConnectionForm({
       !name.trim() ||
       modelCatalogState !== "loaded" ||
       !models.length ||
-      !models.includes(model.trim()) ||
+      (guided ? !choice.valid : !models.includes(model.trim())) ||
       (reconnectName && !acknowledged) ||
       !keyId ||
       generation === undefined ||
@@ -330,11 +476,30 @@ function AccountConnectionForm({
     const current = () =>
       context.current.active && context.current.generation === started;
     try {
+      if (tool === "workbuddy") {
+        if (!guided || !onGuidedSave) return;
+        await saveWorkBuddyModel(
+          started,
+          keyId,
+          choice.selected,
+          selected.group_id,
+        );
+        if (current()) onGuidedSave("", keyId, choice.primary, choice.selected);
+        return;
+      }
       const provider = await invoke<Provider>(
         replacementProvider
           ? "osir_replace_connection_key"
           : "osir_connect_key",
         {
+          ...(guided
+            ? {
+                expectedGroupId: selected.group_id ?? 0,
+                ...(tool === "claude"
+                  ? { claudeRoles: choice.claudeRoles }
+                  : {}),
+              }
+            : {}),
           request: {
             tool,
             key_id: keyId,
@@ -348,7 +513,9 @@ function AccountConnectionForm({
                     replacementProvider.meta?.osirBinding?.reference,
                 }
               : {}),
-            ...(models.length ? { models } : {}),
+            ...(models.length
+              ? { models: guided ? choice.selected : models }
+              : {}),
             ...(!replacementProvider && tool === "codex" && !hideAggregationName
               ? { hideAggregationName: false }
               : {}),
@@ -362,16 +529,20 @@ function AccountConnectionForm({
         setModel("");
         setModels([]);
         dirtyCallback.current?.(false);
-        onSaved(provider);
+        if (onGuidedSave)
+          onGuidedSave(provider.id, keyId, model.trim(), choice.selected);
+        else onSaved(provider);
       }
     } catch (cause) {
       if (current()) {
         setError(
-          replacementProvider
-            ? "密钥更换未完成：" +
+          tool === "workbuddy"
+            ? connectionError(cause)
+            : replacementProvider
+              ? "密钥更换未完成：" +
                 connectionError(cause) +
                 " 请刷新供应商列表核对后重试。"
-            : "连接保存未确认完成，请先检查供应商列表，避免重复添加。",
+              : "连接保存未确认完成，请先检查供应商列表，避免重复添加。",
         );
       }
     } finally {
@@ -418,6 +589,302 @@ function AccountConnectionForm({
         )}
       </div>
     );
+  const creation = generation !== undefined && (
+    <AccountKeyCreation
+      actionContainer={
+        guided && keyTab === "create" && !modelStep ? guided.footer : undefined
+      }
+      suggestedName={guided ? setupNames[tool] : undefined}
+      setupTool={guided ? tool : undefined}
+      onDirtyChange={onCreationDirty}
+      generation={generation}
+      canCreateKeys={session.data?.canCreateKeys === true}
+      onBusy={creationBusy}
+      onCreated={(key) => {
+        setKeySearch("");
+        setSearch("");
+        setPage(1);
+        setCreatedNotice(`已创建 ${key.name} · ${key.masked_key}。`);
+        setCreatedKey(key);
+        setKeyId(key.id);
+        setModel("");
+        setModels([]);
+        setModelCatalogState("idle");
+        setError("");
+        setKeyTab("existing");
+        setDraft(newModelDraft());
+        setChangingGroup(undefined);
+        setGroupNotice("");
+        setModelSearch("");
+        guided?.next();
+        void query.invalidateQueries({
+          queryKey: ["osir-account", generation, "keys"],
+        });
+      }}
+    />
+  );
+  if (guided) {
+    const count = keyPage?.total ?? 0;
+    const canAdvance =
+      !!selected &&
+      usable &&
+      !keys.isFetching &&
+      !keys.isError &&
+      !creating &&
+      !busy;
+    const currentGroup =
+      selected && (groupOf(selected)?.name || keyGroup(selected));
+    const loading =
+      modelCatalogState === "loading" ||
+      modelCatalogState === "idle" ||
+      keys.isFetching ||
+      groups.isFetching;
+    return (
+      <div className="setup-connection">
+        <div hidden={modelStep}>
+          {changingGroup && generation !== undefined ? (
+            <SetupKeyGroup
+              key={changingGroup.id}
+              tool={tool}
+              selected={changingGroup}
+              footer={guided.footer}
+              groups={guidedGroups ?? []}
+              generation={generation}
+              granted={session.data?.canChangeKeyGroup === true}
+              onBusy={creationBusy}
+              onClose={() => setChangingGroup(undefined)}
+              onChanged={(changed, notice) => {
+                resetSelection();
+                setCreatedKey(changed);
+                setKeyId(changed.id);
+                setGroupNotice(notice);
+              }}
+            />
+          ) : (
+            <>
+              <fieldset className="osir-key-tabs" disabled={busy || creating}>
+                <OsirTabs
+                  label="账户密钥连接方式"
+                  value={keyTab}
+                  items={[
+                    { value: "existing", label: "使用已有密钥" },
+                    { value: "create", label: "创建新密钥" },
+                  ]}
+                  onChange={(value) => {
+                    initialized.current = true;
+                    setError("");
+                    setKeyTab(value);
+                  }}
+                />
+              </fieldset>
+              <div hidden={keyTab !== "create"}>{creation}</div>
+              {keyTab === "existing" && (
+                <>
+                  {groupNotice && (
+                    <p role="status" className="setup-group-note">
+                      {groupNotice}
+                    </p>
+                  )}
+                  {(count > 5 || search || keySearch) && (
+                    <form
+                      className="setup-search"
+                      onSubmit={(e) => {
+                        e.preventDefault();
+                        searchKeys(keySearch);
+                      }}
+                    >
+                      <input
+                        type="search"
+                        aria-label="搜索密钥名称"
+                        placeholder="搜索密钥名称"
+                        value={keySearch}
+                        onChange={(e) => setKeySearch(e.target.value)}
+                      />
+                      <button type="submit">搜索</button>
+                      {search && (
+                        <button type="button" onClick={() => searchKeys("")}>
+                          清除
+                        </button>
+                      )}
+                    </form>
+                  )}
+                  {keys.isError || groups.isError ? (
+                    <p role="alert">
+                      暂时无法读取密钥和分组。
+                      <button
+                        onClick={() => {
+                          void keys.refetch();
+                          void groups.refetch();
+                        }}
+                      >
+                        重试
+                      </button>
+                    </p>
+                  ) : keys.isLoading || groups.isLoading ? (
+                    <p role="status">正在查找可用密钥…</p>
+                  ) : choices.length ? (
+                    <div
+                      className="setup-rows"
+                      role="radiogroup"
+                      aria-label="已有账户密钥"
+                    >
+                      {choices.map((key) => (
+                        <div
+                          key={key.id}
+                          className="setup-option setup-key-row"
+                          data-selected={keyId === key.id}
+                        >
+                          <label>
+                            <input
+                              type="radio"
+                              name={keyListId}
+                              checked={key.id === keyId}
+                              disabled={
+                                creating || keys.isFetching || groups.isFetching
+                              }
+                              onChange={() => {
+                                resetSelection();
+                                setKeyId(key.id);
+                              }}
+                            />
+                            <span>
+                              <strong>{key.name}</strong>
+                              <small>{key.masked_key}</small>
+                            </span>
+                            <span className="setup-group">
+                              {groupFit(tool, groupOf(key)) === "blocked"
+                                ? "请切换分组"
+                                : groupOf(key)?.name || keyGroup(key)}
+                            </span>
+                          </label>
+                          <button
+                            className="setup-switch-group"
+                            type="button"
+                            aria-label={"切换 " + key.name + " 的分组"}
+                            disabled={
+                              busy ||
+                              creating ||
+                              groups.isFetching ||
+                              keys.isFetching
+                            }
+                            onClick={() => setChangingGroup(key)}
+                          >
+                            切换分组
+                          </button>
+                        </div>
+                      ))}
+                    </div>
+                  ) : (
+                    <p className="setup-empty" role="status">
+                      {search
+                        ? "没有匹配的可用密钥，请修改搜索。"
+                        : count > 20
+                          ? "本页没有合适的密钥，请翻页或创建新密钥。"
+                          : "没有适合此工具的密钥，请选择「创建新密钥」。"}
+                    </p>
+                  )}
+                  {(count > 20 || page > 1) && (
+                    <div className="setup-pagination">
+                      <button
+                        disabled={keys.isFetching || page <= 1}
+                        onClick={() => changePage(page - 1)}
+                      >
+                        上一页
+                      </button>
+                      第 {page} 页
+                      <button
+                        disabled={keys.isFetching || page * 20 >= count}
+                        onClick={() => changePage(page + 1)}
+                      >
+                        下一页
+                      </button>
+                    </div>
+                  )}
+                  {guided.footer &&
+                    !modelStep &&
+                    createPortal(
+                      <button
+                        className="primary"
+                        disabled={!canAdvance}
+                        onClick={guided.next}
+                      >
+                        下一步
+                      </button>,
+                      guided.footer,
+                    )}
+                </>
+              )}
+            </>
+          )}
+        </div>
+        {modelStep && (
+          <>
+            {selected && (
+              <div className="setup-selection">
+                <KeyRound size={16} />
+                <strong>{selected.name}</strong>
+                <span>{selected.masked_key}</span>
+                <span>{currentGroup}</span>
+              </div>
+            )}
+            {keys.isError || groups.isError || !selected ? (
+              <p role="alert">无法确认密钥，请返回上一步重新选择。</p>
+            ) : (
+              <>
+                <SetupModels
+                  tool={tool}
+                  loading={loading}
+                  models={models}
+                  draft={draft}
+                  search={modelSearch}
+                  busy={busy || creating || !usable}
+                  model={model}
+                  onSearch={setModelSearch}
+                  onChange={setDraft}
+                  onDefault={setModel}
+                  onRefresh={() => {
+                    setDraft((old) => ({ ...old, removed: [] }));
+                    setModelRevision((n) => n + 1);
+                  }}
+                />
+                {groupFit(tool, groupOf(selected)) === "unknown" && (
+                  <p className="osir-muted">
+                    分组兼容性待确认，请在工具中试发消息。
+                  </p>
+                )}
+              </>
+            )}
+            {error && (
+              <p className="osir-error" role="alert">
+                {error}
+              </p>
+            )}
+            {guided.footer &&
+              createPortal(
+                <button
+                  className="primary"
+                  disabled={
+                    !canAdvance ||
+                    !choice.valid ||
+                    loading ||
+                    modelCatalogState !== "loaded" ||
+                    !choice.primary
+                  }
+                  onClick={() => void saveConnection()}
+                >
+                  {busy
+                    ? "正在保存…"
+                    : tool === "workbuddy"
+                      ? "保存自定义模型"
+                      : "保存并使用"}
+                </button>,
+                guided.footer,
+              )}
+          </>
+        )}
+      </div>
+    );
+  }
   return (
     <div className="osir-account-connection" ref={connectionRef}>
       {replacementProvider && (
@@ -455,29 +922,7 @@ function AccountConnectionForm({
       </fieldset>
       {generation !== undefined && (
         <div hidden={keyTab !== "create"}>
-          <fieldset disabled={busy}>
-            <AccountKeyCreation
-              generation={generation}
-              canCreateKeys={session.data?.canCreateKeys === true}
-              onBusy={creationBusy}
-              onCreated={(key) => {
-                setKeySearch("");
-                setSearch("");
-                setPage(1);
-                setCreatedNotice(`已创建 ${key.name} · ${key.masked_key}。`);
-                setCreatedKey(key);
-                setKeyId(key.id);
-                setModel("");
-                setModels([]);
-                setModelCatalogState("idle");
-                setError("");
-                setKeyTab("existing");
-                void query.invalidateQueries({
-                  queryKey: ["osir-account", generation, "keys"],
-                });
-              }}
-            />
-          </fieldset>
+          <fieldset disabled={busy}>{creation}</fieldset>
         </div>
       )}
       {createdNotice && <p role="status">{createdNotice}</p>}
@@ -677,7 +1122,9 @@ function AccountConnectionForm({
           )}
           <div hidden={!selected} className="osir-form">
             <div className="osir-row">
-              <strong>默认模型</strong>
+              <strong>
+                {tool === "workbuddy" ? "添加到 WorkBuddy 的模型" : "默认模型"}
+              </strong>
               {modelCatalogState === "loading" ? (
                 <span className="osir-muted" role="status">
                   正在读取模型…

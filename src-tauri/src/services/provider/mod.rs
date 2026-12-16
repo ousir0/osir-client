@@ -2755,6 +2755,56 @@ requires_openai_auth = true
 
     #[test]
     #[serial]
+    fn sync_opencode_reports_failed_provider_and_still_applies_other_entries() {
+        with_test_home(|state, _| {
+            fs::create_dir_all(crate::opencode_config::get_opencode_dir()).unwrap();
+            let mut bad = opencode_provider("a-missing-definition");
+            bad.settings_config = json!({"options": {"apiKey": "synthetic-secret"}});
+            let mut good = opencode_provider("z-valid");
+            good.sort_index = Some(1);
+            let omo = opencode_omo_provider("omo-preset", "omo");
+            for provider in [&bad, &good, &omo] {
+                state
+                    .db
+                    .save_provider(AppType::OpenCode.as_str(), provider)
+                    .unwrap();
+            }
+            state
+                .db
+                .save_mcp_server(&crate::app_config::McpServer {
+                    id: "ctx".into(),
+                    name: "ctx".into(),
+                    server: json!({"type": "stdio", "command": "ctx-server"}),
+                    apps: crate::app_config::McpApps {
+                        opencode: true,
+                        ..Default::default()
+                    },
+                    description: None,
+                    homepage: None,
+                    docs: None,
+                    tags: vec![],
+                })
+                .unwrap();
+
+            let error = ProviderService::sync_current_provider_for_app(state, AppType::OpenCode)
+                .expect_err("missing provider definition should be reported")
+                .to_string();
+            assert!(error.contains(&bad.id), "{error}");
+            assert!(!error.contains(&good.id), "{error}");
+            assert!(!error.contains(&omo.id), "{error}");
+            assert!(!error.contains("synthetic-secret"), "{error}");
+            let live = crate::opencode_config::get_providers().unwrap();
+            assert!(live.contains_key(&good.id));
+            assert!(!live.contains_key(&bad.id));
+            assert!(!live.contains_key(&omo.id));
+            assert!(crate::opencode_config::get_mcp_servers()
+                .unwrap()
+                .contains_key("ctx"));
+        });
+    }
+
+    #[test]
+    #[serial]
     fn sync_current_provider_for_app_skips_db_only_opencode_provider() {
         with_test_home(|state, _| {
             let provider = opencode_provider("db-only-opencode");
@@ -7081,12 +7131,37 @@ impl ProviderService {
     /// 直连指针或代理路由指着的供应商不能删（见 `mode::current::is_referenced`）。
     /// 对于累加模式应用（OpenCode, OpenClaw），可以随时删除任意供应商，同时从 live 配置中移除。
     pub fn delete(state: &AppState, app_type: AppType, id: &str) -> Result<(), AppError> {
+        Self::delete_inner(state, app_type, id, false)
+    }
+
+    pub fn delete_confirmed(state: &AppState, app_type: AppType, id: &str) -> Result<(), AppError> {
+        let confirmed = matches!(
+            app_type,
+            AppType::Codex
+                | AppType::Claude
+                | AppType::Gemini
+                | AppType::Agy
+                | AppType::ClaudeDesktop
+                | AppType::OpenCode
+                | AppType::Dsh
+        );
+        Self::delete_inner(state, app_type, id, confirmed)
+    }
+
+    fn delete_inner(
+        state: &AppState,
+        app_type: AppType,
+        id: &str,
+        confirmed: bool,
+    ) -> Result<(), AppError> {
         let _osir_write_guard = managed_update::lock_open_code(state, &app_type);
         if app_type == AppType::Pi {
             return pi::delete(state, id);
         }
         if app_type == AppType::Dsh {
-            return crate::dsh_config::remove_saved(&state.db, id, true);
+            return crate::dsh_config::remove_saved_with_confirmation(
+                &state.db, id, true, confirmed,
+            );
         }
         if app_type == AppType::Kimi {
             Self::ensure_kimi_provider_editable(id)?;
@@ -7160,20 +7235,37 @@ impl ProviderService {
                     _ => {}
                 }
             }
-            state.db.delete_provider(app_type.as_str(), id)?;
+            if confirmed && existing.is_some() {
+                state
+                    .db
+                    .delete_confirmed_provider(app_type.as_str(), id, false)?;
+            } else {
+                state.db.delete_provider(app_type.as_str(), id)?;
+            }
             return Ok(());
         }
 
         // Hold through reference checks, member removal and DB deletion. The
         // lock entry migrates historical managed identity before evidence is lost,
         // including rows already removed from the active member list.
-        let _switch_guard = if matches!(app_type, AppType::Codex | AppType::Agy) {
+        let _switch_guard = if confirmed || matches!(app_type, AppType::Codex | AppType::Agy) {
             crate::mode::controller::lock_settled_blocking(state, &app_type)?
         } else {
             None
         };
-
-        if crate::mode::current::is_referenced(&state.db, &app_type, id)? {
+        let mut clear_pointer = false;
+        if confirmed {
+            let row = state
+                .db
+                .get_provider_by_id(id, app_type.as_str())?
+                .ok_or_else(|| AppError::Message("此供应商已移除，请刷新列表。".into()))?;
+            if row.category.as_deref() == Some("official") {
+                return Err(AppError::Message("请在工具中管理官方登录。".into()));
+            }
+            clear_pointer =
+                crate::mode::controller::prepare_confirmed_deletion_locked(state, &app_type, id)
+                    .map_err(AppError::Message)?;
+        } else if crate::mode::current::is_referenced(&state.db, &app_type, id)? {
             return Err(AppError::Message(
                 "无法删除当前正在使用的供应商".to_string(),
             ));
@@ -7182,7 +7274,7 @@ impl ProviderService {
         // Stack 名单里的先移出（和客户端文件同一个操作提交，key 留在登记簿里），成功了再删行。
         // 删行失败时它已经不在名单里，重新加入即可。
         if crate::mode::stack::is_member(&app_type, id)? {
-            if app_type == AppType::Codex {
+            if _switch_guard.is_some() {
                 futures::executor::block_on(crate::mode::controller::set_stack_member_locked(
                     state, &app_type, id, false,
                 ))
@@ -7195,7 +7287,16 @@ impl ProviderService {
             }
         }
 
-        state.db.delete_provider(app_type.as_str(), id)?;
+        if confirmed {
+            if clear_pointer {
+                crate::settings::set_current_provider(&app_type, None)?;
+            }
+            state
+                .db
+                .delete_confirmed_provider(app_type.as_str(), id, clear_pointer)?;
+        } else {
+            state.db.delete_provider(app_type.as_str(), id)?;
+        }
         Ok(())
     }
 

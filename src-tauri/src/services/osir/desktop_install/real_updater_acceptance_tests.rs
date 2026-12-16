@@ -596,29 +596,34 @@ async fn osir_mirror_package_first_install_in_new_private_root() {
             "mirror_install_started",
             json!({"build":candidate,"bytes":checked.release.full_size}),
         )?;
+        record(
+            &report_path,
+            &mut evidence,
+            "package_source",
+            json!({"network":std::env::var_os("OSIR_ACCEPTANCE_SIGNED_ZIP").is_none()}),
+        )?;
         let result = async {
-            let verified = coordinator
-                .0
-                .transport
-                .download(plan, &coordinator.0.root.join("downloads"), &lease.token)
-                .await?;
-            tokio::task::spawn_blocking(move || {
-                let root = lease.inner.root.clone();
-                let mut backend = FsBackend::open(&root)?;
-                if installed(&root)?.is_some() {
-                    return Err(InstallError::Changed);
+            let downloads = coordinator.0.root.join("downloads");
+            let verified = match std::env::var_os("OSIR_ACCEPTANCE_SIGNED_ZIP") {
+                None => {
+                    coordinator
+                        .0
+                        .transport
+                        .download(plan, &downloads, &lease.token)
+                        .await?
                 }
-                not_running(&root.join("Codex.app"))?;
-                let mut journal = backend.prepare(&lease.id, None, verified.build())?;
-                let work = journal.staged.parent().ok_or(InstallError::Storage)?;
-                unpack(&verified, work, &journal.staged, &lease.token)?;
-                SystemVerifier.verify(&journal.staged, journal.target_build)?;
-                lease.commit()?;
-                tx::begin(&mut backend, &SystemVerifier, &root, &mut journal)?;
-                Ok::<_, InstallError>(report(&journal))
-            })
-            .await
-            .map_err(|_| InstallError::Storage)?
+                Some(path) => {
+                    eprintln!("Rechecking signed ZIP from disk, no network package transfer");
+                    VerifiedFile::verify_acceptance_file(Path::new(&path), &plan, &downloads)?
+                }
+            };
+            eprintln!("Codex package signature verified");
+            // Exercise the same target validation, extraction, verification and
+            // transactional activation as the actual app. The root directory
+            // already exists and must never be treated as an application.
+            tokio::task::spawn_blocking(move || install_verified(lease, verified, None))
+                .await
+                .map_err(|_| InstallError::Storage)?
         }
         .await;
         let installed = match result {

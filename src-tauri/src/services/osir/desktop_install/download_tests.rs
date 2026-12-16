@@ -555,9 +555,15 @@ async fn cancellation_is_sticky_and_cached_feed_rechecks_current_build() {
     let cancel = Cancellation::default();
     transport.feeds.lock().await.entries.push(Cached {
         source: Source::Official,
-        resolved_source: Source::Official,
         arch: Architecture::Arm64,
-        xml: include_str!("fixtures/release-appcast.xml").into(),
+        plan: release::parse_release(
+            Source::Official,
+            Architecture::Arm64,
+            release::appcast_url(Source::Official, Architecture::Arm64),
+            include_str!("fixtures/release-appcast.xml"),
+            0,
+        )
+        .unwrap(),
         at: Instant::now(),
     });
     let p = transport
@@ -575,6 +581,13 @@ async fn cancellation_is_sticky_and_cached_feed_rechecks_current_build() {
 }
 
 #[test]
+fn slow_transfers_are_bounded_by_size_and_idle_time() {
+    assert_eq!(transfer_timeout(1), Duration::from_secs(600));
+    assert!(transfer_timeout(719001886) > Duration::from_secs(2700));
+    assert_eq!(transfer_timeout(u64::MAX), Duration::from_secs(7200));
+}
+
+#[test]
 fn automatic_source_selects_newer_reachable_feed_and_prefers_mirror_on_ties() {
     let feed = |source, build: u64| {
         let xml = include_str!("fixtures/release-appcast.xml").replace("3575", &build.to_string());
@@ -586,7 +599,7 @@ fn automatic_source_selects_newer_reachable_feed_and_prefers_mirror_on_ties() {
             0,
         )
         .unwrap();
-        Ok((xml, plan))
+        Ok(plan)
     };
     for (mirror, official, expected, build) in [
         (Some(3575), Some(3576), Source::Official, 3576),
@@ -601,8 +614,7 @@ fn automatic_source_selects_newer_reachable_feed_and_prefers_mirror_on_ties() {
         let official = official
             .map(|build| feed(Source::Official, build))
             .unwrap_or(Err(DownloadError::Timeout));
-        let (source, _, plan) = choose_automatic(mirror, official).unwrap();
-        assert_eq!(source, expected);
+        let plan = choose_automatic(mirror, official).unwrap();
         assert_eq!(plan.source(), expected);
         assert_eq!(plan.metadata().build, build);
     }
@@ -614,9 +626,15 @@ async fn automatic_cache_keeps_resolved_source_and_recompares_selected_target() 
     let transport = ReleaseTransport::new().unwrap();
     transport.feeds.lock().await.entries.push(Cached {
         source: Source::Auto,
-        resolved_source: Source::Official,
         arch: Architecture::Arm64,
-        xml: include_str!("fixtures/release-appcast.xml").into(),
+        plan: release::parse_release(
+            Source::Official,
+            Architecture::Arm64,
+            release::appcast_url(Source::Official, Architecture::Arm64),
+            include_str!("fixtures/release-appcast.xml"),
+            0,
+        )
+        .unwrap(),
         at: Instant::now(),
     });
     let first = transport

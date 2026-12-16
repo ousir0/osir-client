@@ -41,6 +41,7 @@ pub struct SessionStatus {
     pub recovery: SessionRecovery,
     /// Derived from the active grant; false while disconnected.
     pub can_create_keys: bool,
+    pub can_change_key_group: bool,
     pub generation: u64,
     pub profile: Option<super::account::AccountProfile>,
 }

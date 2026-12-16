@@ -306,7 +306,7 @@ export function OsirDsh({
       <ConfirmDialog
         isOpen={!!deletion}
         title="删除连接"
-        message={`确认删除「${deletion?.name ?? ""}」？DeepSeek 中对应的供应商配置也会移除。`}
+        message={`确认删除「${deletion?.name ?? ""}」？${current.data === deletion?.id ? "这家供应商正在使用，删除可能会中断对话。" : "如果正在使用，删除可能会中断对话。"}DeepSeek 中对应的供应商配置也会移除。`}
         variant="destructive"
         pending={busy}
         onCancel={() => {
@@ -315,7 +315,7 @@ export function OsirDsh({
         onConfirm={() => {
           if (deletion)
             void apply(async () => {
-              const ok = await providersApi.delete(deletion.id, TOOL);
+              const ok = await providersApi.delete(deletion.id, TOOL, true);
               if (!ok) throw new Error("删除未确认完成，请刷新后核对");
               setDeletion(null);
               setDrawer(null);

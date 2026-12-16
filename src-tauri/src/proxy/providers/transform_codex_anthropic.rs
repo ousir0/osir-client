@@ -12,8 +12,9 @@
 
 use super::codex_compaction;
 use super::transform_codex_chat::{
-    build_codex_tool_context_from_request, response_tool_call_item_from_chat_name,
-    response_tool_call_item_id_from_chat_name, CodexToolContext,
+    build_codex_tool_context_from_request, response_message_item_id_indexed,
+    response_tool_call_item_from_chat_name, response_tool_call_item_id_from_chat_name,
+    CodexToolContext,
 };
 use super::transform_responses::{sanitize_anthropic_tool_use_input, TOOL_RESULT_ERROR_MARKER};
 use crate::proxy::error::ProxyError;
@@ -465,7 +466,9 @@ fn chat_tool_to_anthropic_tool(chat_tool: &Value) -> Option<Value> {
     if let Some(description) = function.get("description").and_then(|value| value.as_str()) {
         tool["description"] = json!(description);
     }
-    // Bedrock rejects the OpenAI-specific `strict` flag on tool definitions.
+    if let Some(strict) = function.get("strict").and_then(|value| value.as_bool()) {
+        tool["strict"] = json!(strict);
+    }
     Some(tool)
 }
 
@@ -485,10 +488,11 @@ fn map_tool_choice_to_anthropic(tool_choice: &Value, tool_context: &CodexToolCon
                 let upstream_name = tool_context.chat_name_for_response_function(name, namespace);
                 json!({ "type": "tool", "name": upstream_name })
             }
-            Some("custom") => json!({
-                "type": "tool",
-                "name": obj.get("name").and_then(|value| value.as_str()).unwrap_or("")
-            }),
+            Some("custom") => {
+                let name = obj.get("name").and_then(Value::as_str).unwrap_or("");
+                let upstream_name = tool_context.chat_name_for_response_function(name, None);
+                json!({ "type": "tool", "name": upstream_name })
+            }
             Some("tool_search") => {
                 json!({ "type": "tool", "name": TOOL_SEARCH_PROXY_NAME })
             }
@@ -581,7 +585,7 @@ fn convert_input_to_messages(
                     json!({
                         "type": "tool_use",
                         "id": call_id,
-                        "name": name,
+                        "name": tool_context.chat_name_for_response_function(name, None),
                         "input": { "input": input }
                     }),
                 );
@@ -1315,7 +1319,7 @@ pub(crate) fn anthropic_response_to_responses_with_context(
         if !text_parts.is_empty() {
             let idx = output.len();
             output.push(json!({
-                "id": format!("{response_id}_msg_{idx}"),
+                "id": response_message_item_id_indexed(&response_id, idx),
                 "type": "message",
                 "status": "completed",
                 "role": "assistant",
@@ -1730,27 +1734,6 @@ mod tests {
         assert_eq!(tools[0]["input_schema"]["type"], "object");
         assert!(tools[0].get("parameters").is_none());
         assert_eq!(tools[1]["name"], "apply_patch");
-    }
-
-    #[test]
-    fn test_request_tools_do_not_forward_openai_strict_flag() {
-        for strict in [true, false] {
-            let input = json!({
-                "model": "claude",
-                "input": [{ "role": "user", "content": "hi" }],
-                "tools": [{
-                    "type": "function",
-                    "name": "get_weather",
-                    "parameters": {"type": "object"},
-                    "strict": strict
-                }]
-            });
-            let result = responses_request_to_anthropic(input, 4096).unwrap();
-            let tool = &result["tools"][0];
-            assert_eq!(tool["name"], "get_weather");
-            assert_eq!(tool["input_schema"]["type"], "object");
-            assert!(tool.get("strict").is_none());
-        }
     }
 
     #[test]
@@ -2490,6 +2473,7 @@ mod tests {
         assert_eq!(result["id"], "resp_msg_1");
         assert_eq!(result["status"], "completed");
         assert_eq!(result["output"][0]["type"], "message");
+        assert_eq!(result["output"][0]["id"], "msg_msg_1_0");
         assert_eq!(result["output"][0]["content"][0]["type"], "output_text");
         assert_eq!(result["output"][0]["content"][0]["text"], "Hello!");
         assert_eq!(result["usage"]["input_tokens"], 10);

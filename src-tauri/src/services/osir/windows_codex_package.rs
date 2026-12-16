@@ -131,6 +131,43 @@ fn parse_mirror_release(
     })
 }
 
+/// Prefer the machine architecture if Windows is running our x64 executable
+/// under emulation. Always revalidate the manifest and Marketplace signature.
+pub fn install_architecture(process: &str, machine: Option<&str>) -> Result<&'static str, String> {
+    if machine.is_some_and(|a| a.eq_ignore_ascii_case("ARM64")) {
+        return Ok("aarch64");
+    }
+    match normalize_architecture(process)? {
+        "x64" => Ok("x86_64"),
+        "arm64" => Ok("aarch64"),
+        _ => Err("此架构暂不支持 Codex 安装。".into()),
+    }
+}
+
+/// Exact official packages independently verified by Windows Marketplace.
+/// No user input, XML or redirect can choose an object key.
+pub fn object_release(architecture: &str) -> Result<PackageRelease, String> {
+    let arch = normalize_architecture(architecture)?;
+    let (size, sha256) = match arch {
+        "x64" => (
+            776539121,
+            "44aa7d35e7a6928e7f3a3a759a69848625e2742db0e32cb11a4a6eeb1bf2c317",
+        ),
+        "arm64" => (
+            800514637,
+            "4b5d7f581ab6655384027e069152c8458208512f6fbf6b74c252e5b53d0a3fb5",
+        ),
+        _ => unreachable!(),
+    };
+    let version = "26.1212.4238.0";
+    Ok(PackageRelease{
+        version:version.into(), package_version:version.into(), tag:"osir-object".into(),
+        build:package_version_number(version)?, size,
+        url:format!("https://osirvedio.cn-nb1.rains3.com/osir-client/tool-mirrors/codex/{sha256}/ChatGPT-{arch}.msix"),
+        sha256:Some(sha256.into()), checksum_url:None, checksum_sha256:None,
+    })
+}
+
 pub fn official_release(
     version: &str,
     size: u64,
@@ -334,6 +371,26 @@ mod tests {
                 {"name": "SHA256SUMS-windows.txt", "size": 128, "digest": format!("sha256:{}", "b".repeat(64)), "browser_download_url": format!("https://github.com/{MIRROR_REPOSITORY}/releases/download/{tag}/SHA256SUMS-windows.txt")}
             ]
         })
+    }
+
+    #[test]
+    fn verified_objects_bind_native_architecture_build_and_digest() {
+        for (process, machine, expected) in [
+            ("x86_64", Some("ARM64"), "arm64"),
+            ("x86_64", None, "x64"),
+            ("aarch64", None, "arm64"),
+        ] {
+            let arch = install_architecture(process, machine).unwrap();
+            let release = object_release(arch).unwrap();
+            assert_eq!(
+                release.build,
+                package_version_number("26.1212.4238.0").unwrap()
+            );
+            let digest = release.sha256.unwrap();
+            assert_eq!(digest.len(), 64);
+            assert_eq!(release.url,format!("https://osirvedio.cn-nb1.rains3.com/osir-client/tool-mirrors/codex/{digest}/ChatGPT-{expected}.msix"));
+        }
+        assert!(object_release("invalid").is_err());
     }
 
     #[test]

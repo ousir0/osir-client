@@ -1,7 +1,5 @@
 //! Windows metadata and fixed-source policy. Pure policy tests never launch apps.
 use serde::Deserialize;
-#[path = "osir_tools_windows_anywhere.rs"]
-mod anywhere;
 
 use crate::services::osir::windows_codex_package::{
     PACKAGE_FAMILY, PACKAGE_IDENTITY as CODEX_PACKAGE, PACKAGE_PUBLISHER as CODEX_PUBLISHER,
@@ -75,6 +73,8 @@ pub(crate) fn session_url(id: &str) -> Result<String, String> {
 pub(crate) struct Installation {
     pub root: String,
     pub executable: String,
+    // WorkBuddy's signed launcher exits after starting a versioned window process.
+    pub window_executable: Option<String>,
     pub relative: String,
     pub version: String,
     pub family: Option<String>,
@@ -85,10 +85,17 @@ pub(crate) struct Installation {
 }
 
 impl Installation {
+    pub fn window_image(&self) -> &str {
+        self.window_executable
+            .as_deref()
+            .unwrap_or(&self.executable)
+    }
+
     pub fn validate(&self, id: &str) -> Result<(), String> {
         let relative = self.relative.replace('/', "\\");
         let root = path_key(&self.root);
-        if root.len() < 3
+        if (id != "workbuddy" && self.window_executable.is_some())
+            || root.len() < 3
             || root.as_bytes().get(1) != Some(&b':')
             || root.as_bytes().get(2) != Some(&b'\\')
             || self.root.chars().any(char::is_control)
@@ -108,8 +115,35 @@ impl Installation {
             {
                 return Err("无法确认官方 Codex Desktop 安装身份".into());
             }
-        } else if id == "osir-anywhere" {
-            anywhere::validate(self)?;
+        } else if id == "workbuddy" {
+            let version_dir = self
+                .version
+                .split('.')
+                .take(3)
+                .collect::<Vec<_>>()
+                .join(".");
+            if self.window_executable.as_deref().is_some_and(|image| {
+                image.chars().any(char::is_control)
+                    || !same_path(
+                        &format!(r"{root}\versions\{version_dir}\WorkBuddy-app.exe"),
+                        image,
+                    )
+            }) || !relative.eq_ignore_ascii_case("WorkBuddy.exe")
+                || self.publisher != "Tencent Technology (Shenzhen) Company Limited"
+                || self.family.is_some()
+                || self.app_id.is_some()
+                || self.package.is_some()
+                || self.protocol
+                || self.version.len() > 48
+                || !(3..=4).contains(&self.version.split('.').count())
+                || self.version.split('.').any(|p| {
+                    p.is_empty()
+                        || !p.bytes().all(|b| b.is_ascii_digit())
+                        || p.parse::<u32>().is_err()
+                })
+            {
+                return Err("无法确认 WorkBuddy 安装身份".into());
+            }
         } else if id != "claude-desktop"
             || !relative.eq_ignore_ascii_case("Claude.exe")
             || !self.publisher.to_ascii_lowercase().contains("anthropic")
@@ -144,6 +178,52 @@ foreach ($p in $packages) {
     publisher = [string]$p.Publisher
   }
 }
+ConvertTo-Json -InputObject @($result) -Depth 5 -Compress
+"#;
+
+// WorkBuddy 5.13's user installer registers DisplayIcon but no InstallLocation.
+// Do not use a command from the registry. Validate the signed launcher itself.
+pub(crate) const WORKBUDDY_DISCOVERY: &str = r#"
+$root = Join-Path $env:LOCALAPPDATA 'Programs\WorkBuddy'
+$file = Join-Path $root 'WorkBuddy.exe'
+$key = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\BFD312E9-1019-4F57-9F44-F86246833B50'
+if (Test-Path -LiteralPath $key) {
+    $entry=Get-ItemProperty -LiteralPath $key -ErrorAction Stop
+    if ($entry.Publisher -ne 'Tencent Technology (Shenzhen) Company Limited' -or $entry.DisplayName -notmatch '^WorkBuddy( |$)') { throw 'registration' }
+    if ($entry.DisplayIcon) {
+        $file=([string]$entry.DisplayIcon -replace ',[0-9]+$','').Trim('"')
+        if ($file -notmatch '^[A-Za-z]:\\' -or [IO.Path]::GetFileName($file) -ne 'WorkBuddy.exe' -or [IO.Path]::GetFullPath($file) -ne $file) { throw 'path' }
+        $root=Split-Path -Parent $file
+    }
+}
+$result = @()
+if (Test-Path -LiteralPath $file -PathType Leaf) {
+    $signature=Get-AuthenticodeSignature -LiteralPath $file -ErrorAction Stop
+    $publisher=$signature.SignerCertificate.GetNameInfo('SimpleName',$false)
+    $item=Get-Item -LiteralPath $file -ErrorAction Stop
+    if ($signature.Status -ne 'Valid' -or $publisher -ne 'Tencent Technology (Shenzhen) Company Limited' -or $item.VersionInfo.ProductName -ne 'WorkBuddy' -or ($item.Attributes -band [IO.FileAttributes]::ReparsePoint)) { throw 'identity' }
+    $version=[string]$item.VersionInfo.ProductVersion
+    if ($version -notmatch '^(\d+\.\d+\.\d+)(\.\d+)?$') { throw 'version' }
+    $versionDir=$Matches[1]
+    $versions=Join-Path $root 'versions'
+    $window=$null
+    if (Test-Path -LiteralPath $versions) {
+        $dir=Join-Path $versions $versionDir
+        $window=Join-Path $dir 'WorkBuddy-app.exe'
+        foreach ($part in @($versions,$dir,$window)) {
+            $partInfo=Get-Item -LiteralPath $part -ErrorAction Stop
+            if ($partInfo.Attributes -band [IO.FileAttributes]::ReparsePoint) { throw 'path' }
+        }
+        $windowSignature=Get-AuthenticodeSignature -LiteralPath $window -ErrorAction Stop
+        $v=(Get-Item -LiteralPath $window -ErrorAction Stop).VersionInfo
+        if ($windowSignature.Status -ne 'Valid' -or $windowSignature.SignerCertificate.GetNameInfo('SimpleName',$false) -ne $publisher -or $v.ProductName -ne 'WorkBuddy' -or $v.ProductVersion -ne $version) { throw 'window identity' }
+    }
+    $result += @{
+        root=$root; executable=$file; relative='WorkBuddy.exe'; windowExecutable=$window
+        version=[string]$item.VersionInfo.ProductVersion; publisher=$publisher
+        family=$null; appId=$null; protocol=$false; package=$null
+    }
+} elseif (Test-Path -LiteralPath $key) { throw 'incomplete installation' }
 ConvertTo-Json -InputObject @($result) -Depth 5 -Compress
 "#;
 
@@ -241,7 +321,7 @@ pub(crate) async fn discover(id: &str) -> Result<Vec<Installation>, String> {
     let script = match id {
         "codex" => CODEX_DISCOVERY,
         "claude-desktop" => CLAUDE_DISCOVERY,
-        "osir-anywhere" => anywhere::DISCOVERY,
+        "workbuddy" => WORKBUDDY_DISCOVERY,
         _ => return Err("此 Windows 桌面应用尚未接入检测与控制".into()),
     };
     let json = powershell(script, DISCOVERY_BUDGET).await?;
@@ -254,7 +334,9 @@ fn parse_installations(id: &str, json: serde_json::Value) -> Result<Vec<Installa
         serde_json::from_value(json).map_err(|_| "无法读取 Windows 应用安装信息")?;
     for entry in &entries {
         entry.validate(id)?;
-        if !std::path::Path::new(&entry.executable).is_file() {
+        if !std::path::Path::new(&entry.executable).is_file()
+            || !std::path::Path::new(entry.window_image()).is_file()
+        {
             return Err("应用入口已不可用，请修复安装后重试".into());
         }
     }

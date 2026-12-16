@@ -1,3 +1,8 @@
+import {
+  groupFit,
+  type SetupGroup,
+  type SetupTool,
+} from "./setupCompatibility";
 import { useEffect, useRef, useState, useSyncExternalStore } from "react";
 import { createPortal } from "react-dom";
 import { invoke } from "@tauri-apps/api/core";
@@ -19,9 +24,11 @@ export type AccountKeyCreationProps = {
   onCreated: (key: CreatedKeyMetadata) => void;
   onBusy: (busy: boolean) => void;
   onDirtyChange?: (dirty: boolean) => void;
+  suggestedName?: string;
+  setupTool?: SetupTool;
   actionContainer?: HTMLElement | null;
 };
-type Group = { id: number; name?: string; status?: string };
+type Group = SetupGroup;
 type Attempt = {
   pending: boolean;
   uncertain: boolean;
@@ -56,6 +63,8 @@ export function AccountKeyCreation({
   onCreated,
   onBusy,
   onDirtyChange,
+  suggestedName = "",
+  setupTool,
   actionContainer,
 }: AccountKeyCreationProps) {
   // Native groups maps to the authenticated groups/available endpoint.
@@ -110,13 +119,13 @@ export function AccountKeyCreation({
     context.current.operation++;
     setCheckedOperation(undefined);
     setMessage("");
-    setName("");
+    setName(suggestedName);
     setGroup("");
     setQuota("0");
     setExpiry("");
     refreshPending.current = false;
     setRefreshing(false);
-  }, [generation]);
+  }, [generation, suggestedName]);
   useEffect(() => {
     // Native admission, not renderer memory, is authoritative after restart or
     // reauthorization. Reads never send a creation request or clear a record.
@@ -152,15 +161,23 @@ export function AccountKeyCreation({
           (g) =>
             Number.isSafeInteger(g.id) &&
             g.id > 0 &&
-            (!g.status || g.status === "active"),
+            (!g.status || g.status === "active") &&
+            (!setupTool || groupFit(setupTool, g) !== "blocked"),
         )
       : [];
+  if (setupTool)
+    available.sort(
+      (a, b) =>
+        Number(groupFit(setupTool, b) === "preferred") -
+        Number(groupFit(setupTool, a) === "preferred"),
+    );
+  const Options = suggestedName ? "details" : "div";
   const cleanName = name.trim();
   useEffect(() => {
     onDirtyChange?.(
-      name !== "" || group !== "" || quota !== "0" || expiry !== "",
+      name !== suggestedName || group !== "" || quota !== "0" || expiry !== "",
     );
-  }, [name, group, quota, expiry, onDirtyChange]);
+  }, [name, group, quota, expiry, onDirtyChange, suggestedName]);
   const valid =
     cleanName.length > 0 &&
     new TextEncoder().encode(cleanName).length <= 100 &&
@@ -253,7 +270,13 @@ export function AccountKeyCreation({
         expires_at,
       } = result;
       setMessage("密钥已创建，请另行选择密钥保存连接。工具配置尚未应用。");
-      setName("");
+      setName(suggestedName);
+      if (setupTool) {
+        setGroup("");
+        setExpiry("");
+        setQuota("0");
+        setMessage("");
+      }
       callbacks.current.onCreated({
         id,
         name,
@@ -398,18 +421,20 @@ export function AccountKeyCreation({
           )}
         </p>
       )}
+      {!setupTool && (
+        <label>
+          密钥名称
+          <input
+            value={name}
+            onChange={(e) => setName(e.target.value)}
+            disabled={busy || uncertain}
+            maxLength={100}
+            required
+          />
+        </label>
+      )}{" "}
       <label>
-        密钥名称
-        <input
-          value={name}
-          onChange={(e) => setName(e.target.value)}
-          disabled={busy || uncertain}
-          maxLength={100}
-          required
-        />
-      </label>
-      <label>
-        可用分组
+        {setupTool ? "模型分组" : "可用分组"}
         <select
           value={group}
           onChange={(e) => setGroup(e.target.value)}
@@ -420,6 +445,15 @@ export function AccountKeyCreation({
           {available.map((g) => (
             <option key={g.id} value={g.id}>
               {g.name || "分组 #" + g.id}
+              {setupTool &&
+                (groupFit(setupTool, g) === "preferred"
+                  ? " · 推荐"
+                  : groupFit(setupTool, g) === "unknown"
+                    ? " · 需核对模型"
+                    : "")}
+              {setupTool && g.subscription_type === "subscription"
+                ? " · 订阅"
+                : ""}
             </option>
           ))}
         </select>
@@ -437,35 +471,59 @@ export function AccountKeyCreation({
         </p>
       )}
       {!groups.isFetching && !groups.isError && available.length === 0 && (
-        <p>暂无可用分组，暂不能创建密钥。</p>
+        <p>
+          {setupTool
+            ? "没有适合此工具的分组，请查看账户权限或换一个工具。"
+            : "暂无可用分组，暂不能创建密钥。"}
+        </p>
       )}
       {groups.isFetching && <p role="status">正在读取可用分组…</p>}
-      <label>
-        额度（USD，0 表示不限额）
-        <input
-          type="number"
-          min="0"
-          max="1000000000"
-          step="any"
-          value={quota}
-          onChange={(e) => setQuota(e.target.value)}
-          disabled={busy || uncertain}
-          required
-        />
-      </label>
-      <label>
-        有效天数（可选）
-        <input
-          type="number"
-          min="1"
-          max="3650"
-          step="1"
-          value={expiry}
-          onChange={(e) => setExpiry(e.target.value)}
-          disabled={busy || uncertain}
-          placeholder="留空表示不设置到期时间"
-        />
-      </label>
+      <Options className="osir-form">
+        {suggestedName && (
+          <summary>
+            密钥设置 · {name} · {quota === "0" ? "不限额" : quota + " USD"} ·{" "}
+            {expiry ? expiry + " 天" : "不设到期时间"}
+          </summary>
+        )}
+        {setupTool && (
+          <label>
+            密钥名称
+            <input
+              value={name}
+              onChange={(e) => setName(e.target.value)}
+              disabled={busy || uncertain}
+              maxLength={100}
+              required
+            />
+          </label>
+        )}
+        <label>
+          额度（USD，0 表示不限额）
+          <input
+            type="number"
+            min="0"
+            max="1000000000"
+            step="any"
+            value={quota}
+            onChange={(e) => setQuota(e.target.value)}
+            disabled={busy || uncertain}
+            required
+          />
+        </label>
+        <label>
+          有效天数（可选）
+          <input
+            type="number"
+            min="1"
+            max="3650"
+            step="1"
+            value={expiry}
+            onChange={(e) => setExpiry(e.target.value)}
+            disabled={busy || uncertain}
+            placeholder="留空表示不设置到期时间"
+          />
+        </label>
+      </Options>
       {!valid && !busy && !uncertain && (
         <p className="osir-muted">
           {new TextEncoder().encode(cleanName).length > 100
@@ -477,7 +535,11 @@ export function AccountKeyCreation({
                     Number(expiry) < 1 ||
                     Number(expiry) > 3650)
                 ? "有效天数须为 1–3650 的整数。"
-                : "填写名称并选择所属分组，额度与有效期可按需设置。"}
+                : setupTool
+                  ? !cleanName
+                    ? "请展开密钥设置填写名称。"
+                    : "选择分组后创建密钥，随后会自动读取可用模型。"
+                  : "填写名称并选择所属分组，额度与有效期可按需设置。"}
         </p>
       )}
       {message && (

@@ -258,24 +258,23 @@ test("Mac native evidence binds launch/reopen, native host, isolation and exact 
   }
 });
 
-test("frozen Rust inputs require schema SQL, public key and product metadata individually", (t) => {
+test("frozen Rust inputs require both schema SQL files and the test fixture individually", (t) => {
   const root = mkdtempSync(join(tmpdir(), "osir-ci-inputs-"));
   t.after(() => rmSync(root, { recursive: true, force: true }));
   const rust = {
     "src-tauri/src/database/compatibility.rs":
       'const SCHEMA: &str = include_str!("upstream_v26_schema.sql");',
-    "src-tauri/src/commands/osir_anywhere_install_manifest.rs":
-      'const KEY: &str = include_str!("../../resources/products/osir-anywhere/release-public.pub");',
-    "src-tauri/src/commands/osir_tools_macos.rs":
-      'const PRODUCT: &str = include_str!("../../resources/products/osir-anywhere/manifest.dev.json");',
+    "src-tauri/src/database/backup.rs":
+      'const NEW_SCHEMA: &str = include_str!("upstream_v31_schema.sql");',
+    "src-tauri/src/commands/fixture.rs":
+      'const FIXTURE: &str = include_str!("../../../tests/config/claudeKeyFields.json");',
   };
   const resources = {
     "src-tauri/src/database/upstream_v26_schema.sql":
       "CREATE TABLE fixture(id INTEGER);",
-    "src-tauri/resources/products/osir-anywhere/release-public.pub":
-      "synthetic-public-key",
-    "src-tauri/resources/products/osir-anywhere/manifest.dev.json":
-      '{"install_enabled":false,"download_url":null}',
+    "src-tauri/src/database/upstream_v31_schema.sql":
+      "CREATE TABLE new_fixture(id INTEGER);",
+    "tests/config/claudeKeyFields.json": "{}",
   };
   for (const [relative, contents] of Object.entries({
     ...rust,

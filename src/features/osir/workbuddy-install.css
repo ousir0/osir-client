@@ -1,0 +1,44 @@
+.osir-buddy-install {
+  display: grid;
+  gap: 12px;
+  font-size: 13px;
+  min-width: 0;
+  width: 100%;
+}
+.osir-setup .osir-buddy-install {
+  padding: 20px;
+  border: 1px solid var(--osir-border);
+  border-radius: var(--osir-radius);
+}
+.osir-buddy-install p {
+  color: var(--osir-muted);
+  margin: 0;
+}
+.osir-buddy-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 10px;
+}
+.osir-buddy-progress {
+  display: grid;
+  gap: 6px;
+}
+.osir-buddy-progress progress {
+  width: 100%;
+  height: 8px;
+  accent-color: var(--osir-primary);
+}
+.osir-buddy-progress progress[value] {
+  appearance: none;
+  border: 0;
+  overflow: hidden;
+  border-radius: var(--osir-radius);
+  background-color: var(--osir-accent-tint);
+}
+.osir-buddy-progress progress[value]::-webkit-progress-bar {
+  background-color: var(--osir-accent-tint);
+}
+.osir-buddy-progress progress[value]::-webkit-progress-value {
+  background-color: var(--osir-primary);
+  border-radius: var(--osir-radius);
+}

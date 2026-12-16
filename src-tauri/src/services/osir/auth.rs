@@ -70,11 +70,16 @@ impl AuthConfig {
 pub(super) fn validate_scope(scope: &str) -> Result<(), super::session::SessionError> {
     let scopes: Vec<_> = scope.split(' ').collect();
     if !scopes.contains(&"account:read")
-        || scopes.len() > 5
+        || scopes.len() > 6
         || scopes.iter().any(|s| {
             !matches!(
                 *s,
-                "account:read" | "keys:read" | "keys:write" | "invoices:read" | "invoices:write"
+                "account:read"
+                    | "keys:read"
+                    | "keys:write"
+                    | "invoices:read"
+                    | "invoices:write"
+                    | "keys:group"
             )
         })
         || scopes

@@ -113,6 +113,25 @@ fn cache() -> &'static CatalogCache {
     static CACHE: OnceLock<CatalogCache> = OnceLock::new();
     CACHE.get_or_init(CatalogCache::default)
 }
+pub(crate) fn invalidate_account_key(origin: &str, account: &str, id: i64) {
+    if let Ok(mut entries) = cache().entries.lock() {
+        entries.retain(|identity, _| {
+            if let Ok((_, o, a, k, _, _)) =
+                serde_json::from_str::<(String, String, String, i64, Option<i64>, u64)>(&identity.0)
+            {
+                return o != origin || a != account || k != id;
+            }
+            if let Ok((b, _)) = serde_json::from_str::<(
+                super::key_vault::KeyBinding,
+                super::key_vault::KeyReference,
+            )>(&identity.0)
+            {
+                return b.account_origin != origin || b.account_id != account || b.key_id != id;
+            }
+            true
+        });
+    }
+}
 pub(crate) fn gateway_budget() -> &'static RequestBudget {
     static BUDGET: OnceLock<RequestBudget> = OnceLock::new();
     BUDGET.get_or_init(RequestBudget::default)

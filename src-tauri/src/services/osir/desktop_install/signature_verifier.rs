@@ -65,6 +65,18 @@ fn run(program: &str, args: &[&str], path: &Path) -> Result<String> {
     let out = out.join().map_err(|_| Error::Verification)??;
     let err = err.join().map_err(|_| Error::Verification)??;
     if !success {
+        // Do not return command output or user paths in errors or logs.
+        log::warn!(
+            "Codex signature check failed: {} {}",
+            program,
+            args.first().copied().unwrap_or("")
+        );
+        #[cfg(test)]
+        eprintln!(
+            "Codex signature check failed: {} {}",
+            program,
+            args.first().copied().unwrap_or("")
+        );
         return Err(Error::Verification);
     }
     let mut bytes = out;

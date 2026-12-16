@@ -482,7 +482,7 @@ export function OsirClaudeDesktop({
       <ConfirmDialog
         isOpen={!!deletion}
         title="删除桌面连接"
-        message={`确认删除「${deletion?.name ?? ""}」？仅删除本地连接，云端密钥保持不变。`}
+        message={`确认删除「${deletion?.name ?? ""}」？${status.data?.activeProviderId === deletion?.id ? "这家供应商正在使用，删除可能会中断对话。" : "如果正在使用，删除可能会中断对话。"}云端密钥保持不变。`}
         variant="destructive"
         pending={busy}
         onCancel={() => {
@@ -491,7 +491,11 @@ export function OsirClaudeDesktop({
         onConfirm={() => {
           if (!deletion) return;
           void apply(async () => {
-            const confirmed = await providersApi.delete(deletion.id, TOOL);
+            const confirmed = await providersApi.delete(
+              deletion.id,
+              TOOL,
+              true,
+            );
             if (!confirmed) throw new Error("删除未确认完成，请刷新后核对");
             setDeletion(null);
             setDrawer(null);

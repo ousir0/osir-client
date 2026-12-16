@@ -292,6 +292,39 @@ fn validate_catalog_selection(
     Ok(())
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ClaudeSetupRoles {
+    quick: String,
+    primary: String,
+    advanced: String,
+}
+impl ClaudeSetupRoles {
+    pub(crate) fn apply(
+        &self,
+        request: &ConnectionRequest,
+        provider: &mut Provider,
+    ) -> Result<(), String> {
+        let fields = [
+            ("ANTHROPIC_DEFAULT_HAIKU_MODEL", &self.quick),
+            ("ANTHROPIC_DEFAULT_SONNET_MODEL", &self.primary),
+            ("ANTHROPIC_DEFAULT_OPUS_MODEL", &self.advanced),
+        ];
+        // request.models has already been checked against the native catalog.
+        if request.tool != "claude"
+            || fields
+                .iter()
+                .any(|(_, id)| !request.models.contains(id) || !desktop_conversation_model(id))
+        {
+            return Err("请选择当前分组可用的 Claude Code 模型".into());
+        }
+        for (field, id) in fields {
+            provider.settings_config["env"][field] = json!(id);
+        }
+        Ok(())
+    }
+}
+
 pub fn provider_row(request: &ConnectionRequest, id: String) -> Result<Provider, String> {
     let tool = request.validate()?;
     let origin = super::key_vault::GATEWAY_ORIGIN;

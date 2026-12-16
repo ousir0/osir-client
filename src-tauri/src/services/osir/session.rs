@@ -1,6 +1,4 @@
 //! Native session coordinator. Raw credentials and grants never implement IPC serde.
-#[path = "anywhere_handoff_session.rs"]
-mod anywhere_handoff_session;
 
 #[path = "../../commands/osir_invoice.rs"]
 pub mod invoice;
@@ -212,6 +210,11 @@ impl State {
                 && self.record.as_ref().is_some_and(|record| {
                     record.scope.split(' ').any(|scope| scope == "keys:write")
                 }),
+            can_change_key_group: connected
+                && self
+                    .record
+                    .as_ref()
+                    .is_some_and(|r| r.scope.split(' ').any(|s| s == "keys:group")),
             generation: self.generation,
             profile: if connected {
                 self.profile.clone()
@@ -236,6 +239,7 @@ pub struct AuthManager<B = NativeKeychain> {
         Option<(
             std::time::Instant,
             super::models::DesktopAuthCapability,
+            bool,
             bool,
         )>,
     >,
@@ -435,15 +439,17 @@ impl<B: CredentialBackend + 'static> AuthManager<B> {
             return local;
         }
         let mut cached = self.readiness.lock().await;
-        if let Some((at, capability, _)) = cached.as_ref() {
+        if let Some((at, capability, _, _)) = cached.as_ref() {
             if at.elapsed() < std::time::Duration::from_secs(60) {
                 return capability.clone();
             }
         }
         let mut invoice_support = false;
+        let mut key_group_support = false;
         let capability = match self.client.desktop_authorization_ready().await {
             Ok(support) if support.ready() => {
                 invoice_support = support.invoices();
+                key_group_support = support.key_groups();
                 super::models::DesktopAuthCapability {
                     status: super::models::DesktopAuthStatus::Available,
                     reason: "OSIR 账户浏览器授权已就绪".into(),
@@ -462,6 +468,7 @@ impl<B: CredentialBackend + 'static> AuthManager<B> {
             std::time::Instant::now(),
             capability.clone(),
             invoice_support,
+            key_group_support,
         ));
         capability
     }
@@ -518,15 +525,18 @@ impl<B: CredentialBackend + 'static> AuthManager<B> {
         let mut pending = PendingAuthorization::bind(&endpoint, CLIENT_ID)
             .await
             .map_err(|_| SessionError::Authorization)?;
-        let invoices = self
+        let (invoices, groups) = self
             .readiness
             .lock()
             .await
             .as_ref()
-            .is_some_and(|(at, _, supported)| {
-                *supported && at.elapsed() < std::time::Duration::from_secs(60)
-            });
-        let requested_scope = self.config.login_scope_with_invoices(create_keys, invoices);
+            .filter(|(at, _, _, _)| at.elapsed() < std::time::Duration::from_secs(60))
+            .map(|(_, _, invoices, groups)| (*invoices, *groups))
+            .unwrap_or_default();
+        let mut requested_scope = self.config.login_scope_with_invoices(create_keys, invoices);
+        if create_keys && groups {
+            requested_scope.push_str(" keys:group");
+        }
         pending
             .set_scope(&requested_scope)
             .map_err(|_| SessionError::Configuration)?;
@@ -971,13 +981,23 @@ impl<B: CredentialBackend + 'static> AuthManager<B> {
         previous: Arc<SecretRecord>,
         generation: u64,
     ) -> Result<Arc<SecretRecord>, SessionError> {
+        self.install_fresh_slot(previous.clone(), previous, generation, false)
+            .await
+    }
+    async fn install_fresh_slot(
+        &self,
+        previous: Arc<SecretRecord>,
+        grant: Arc<SecretRecord>,
+        generation: u64,
+        consent: bool,
+    ) -> Result<Arc<SecretRecord>, SessionError> {
         let next = Arc::new(SecretRecord {
-            access_token: previous.access_token.clone(),
-            refresh_token: previous.refresh_token.clone(),
-            expires_at: previous.expires_at,
-            account_id: previous.account_id.clone(),
-            origin: previous.origin.clone(),
-            scope: previous.scope.clone(),
+            access_token: grant.access_token.clone(),
+            refresh_token: grant.refresh_token.clone(),
+            expires_at: grant.expires_at,
+            account_id: grant.account_id.clone(),
+            origin: grant.origin.clone(),
+            scope: grant.scope.clone(),
             slot: Some(uuid::Uuid::new_v4().simple().to_string()),
         });
         let result = next.clone();
@@ -997,7 +1017,19 @@ impl<B: CredentialBackend + 'static> AuthManager<B> {
                 if current.generation != generation {
                     return Err(SessionError::Superseded);
                 }
+                if consent
+                    && (current.cancel.is_none()
+                        || !current
+                            .record
+                            .as_ref()
+                            .is_some_and(|record| Arc::ptr_eq(record, &previous)))
+                {
+                    return Err(SessionError::Superseded);
+                }
                 journal.write_slot(Some(&next.account_id), next.slot.as_deref(), true)?;
+                if consent {
+                    current.cancel = None;
+                }
                 current.cleanup_account = Some(next.account_id.clone());
                 current.cleanup_slot = next.slot.clone();
                 current.record = Some(next.clone());
@@ -1007,14 +1039,107 @@ impl<B: CredentialBackend + 'static> AuthManager<B> {
                 let _ = credentials.delete_slot(&next.account_id, next.slot.as_deref());
                 return Err(error);
             }
-            // Old-item cleanup is silent and best effort. Never revoke: both
-            // records represent the same existing grant, not a new login.
+            // Only the caller knows whether a separate remote session was issued.
             let _ = credentials.delete_slot(&previous.account_id, previous.slot.as_deref());
             Ok(())
         })
         .await
         .map_err(|_| SessionError::Storage)??;
         Ok(result)
+    }
+    /// Request a broader grant in the browser without abandoning the current
+    /// login. Keep this generation and require the same website account.
+    pub async fn group_consent(&self, generation: u64) -> Result<LoginAttempt, SessionError> {
+        self.require_enabled()?;
+        self.check(generation)?;
+        let support = self.client.desktop_authorization_ready().await?;
+        if !support.key_groups() {
+            return Err(SessionError::Disabled);
+        }
+        let mut pending = PendingAuthorization::bind(
+            &format!(
+                "{}/auth/desktop/authorize",
+                self.config.website_origin.trim_end_matches('/')
+            ),
+            CLIENT_ID,
+        )
+        .await
+        .map_err(|_| SessionError::Authorization)?;
+        let (tx, cancelled) = oneshot::channel();
+        let mut state = self.state.lock().unwrap();
+        if state.generation != generation || !state.status().connected {
+            return Err(SessionError::Superseded);
+        }
+        let record = state.record.as_ref().ok_or(SessionError::Unauthorized)?;
+        let mut requested_scope = record.scope.clone();
+        if !requested_scope.split(' ').any(|s| s == "keys:group") {
+            requested_scope.push_str(" keys:group");
+        }
+        pending
+            .set_scope(&requested_scope)
+            .map_err(|_| SessionError::Configuration)?;
+        state.cancel = Some(tx);
+        Ok(LoginAttempt {
+            generation,
+            pending,
+            cancelled,
+            requested_scope,
+        })
+    }
+    pub fn cancel_group_consent(&self, generation: u64) {
+        let mut state = self.state.lock().unwrap();
+        if state.generation == generation && state.record.is_some() {
+            if let Some(cancel) = state.cancel.take() {
+                let _ = cancel.send(());
+            }
+        }
+    }
+    pub async fn finish_group_consent(
+        &self,
+        login: LoginGrant,
+    ) -> Result<SessionStatus, SessionError> {
+        let _operation = self.operation.lock().await;
+        self.check(login.generation)?;
+        let previous = self
+            .state
+            .lock()
+            .unwrap()
+            .record
+            .clone()
+            .ok_or(SessionError::Unauthorized)?;
+        let pair: TokenPair = self
+            .client
+            .auth_post(
+                AuthEndpoint::Exchange,
+                &serde_json::json!({
+                 "grant_type":"authorization_code","client_id":CLIENT_ID,"code":login.grant.code,
+                 "code_verifier":login.grant.verifier,"redirect_uri":login.grant.redirect_uri
+                }),
+            )
+            .await?;
+        let (record, _) = self
+            .resolve(pair, Some(&previous.account_id), &login.requested_scope)
+            .await?;
+        if !record.scope.split(' ').any(|s| s == "keys:group")
+            || !previous
+                .scope
+                .split(' ')
+                .all(|s| record.scope.split(' ').any(|r| r == s))
+        {
+            self.revoke(&record).await;
+            return Err(SessionError::InvalidResponse);
+        }
+        let next = Arc::new(record);
+        if let Err(error) = self
+            .install_fresh_slot(previous.clone(), next.clone(), login.generation, true)
+            .await
+        {
+            self.revoke(&next).await;
+            return Err(error);
+        }
+        self.revoke(&previous).await;
+        self.check(login.generation)?;
+        Ok(self.status())
     }
     /// Compatibility native entry; the supplied id cannot bypass the journal.
     pub async fn restore(&self, account: &str) -> Result<SessionStatus, SessionError> {
@@ -1255,6 +1380,48 @@ impl<B: CredentialBackend + 'static> AuthManager<B> {
             .await;
         self.check(generation)?;
         result.map_err(Into::into)
+    }
+    pub async fn change_key_group(
+        &self,
+        id: i64,
+        old: Option<i64>,
+        next: i64,
+        expected: u64,
+    ) -> Result<super::account::WireKey, String> {
+        let stale = "账户已更改，请刷新后重试";
+        if id <= 0 || next <= 0 || old == Some(next) || old.is_some_and(|v| v <= 0) {
+            return Err("请选择其他分组".into());
+        }
+        self.check(expected).map_err(|_| stale)?;
+        let (generation, record) = self.access().await.map_err(|e| e.to_string())?;
+        if generation != expected {
+            return Err(stale.into());
+        }
+        if !record.scope.split(' ').any(|scope| scope == "keys:group") {
+            return Err("请先授权切换密钥分组".into());
+        }
+        let result = self
+            .client
+            .change_key_group(id, old, next, &record.access_token)
+            .await;
+        self.check(expected).map_err(|_| stale)?;
+        // Even when the response was lost, only a read can confirm the change.
+        let latest = self
+            .read_key(id, expected)
+            .await
+            .map_err(|_| "暂时无法确认分组，请刷新密钥后查看结果")?
+            .data;
+        if latest.group_id == Some(next) {
+            return Ok(latest);
+        }
+        if latest.group_id != old {
+            return Err("密钥分组已在其他地方更改，请刷新后重新选择".into());
+        }
+        Err(match result {
+            Err(AccountError::Forbidden) => "此密钥无法使用该分组，请检查订阅或选择其他分组",
+            _ => "分组尚未切换，请刷新密钥后重试",
+        }
+        .into())
     }
     /// Native-only WireKey; never return it through a Tauri command.
     pub async fn read_key(
@@ -3109,6 +3276,71 @@ assert Handler.index == 11 and not Handler.failed
             Err(SessionError::Superseded)
         ));
     }
+    #[tokio::test]
+    async fn group_change_requires_scope_and_reconciles_without_replaying_mutations() {
+        let mut client = manager(false);
+        client.config.enabled = true;
+        {
+            let mut state = client.state.lock().unwrap();
+            state.profile = Some(profile());
+            state.record = Some(Arc::new(record()));
+        }
+        assert!(!client.status().can_change_key_group);
+        assert!(
+            matches!(client.change_key_group(11,Some(3),5,0).await,Err(message) if message.contains("授权"))
+        );
+        let mut grant = record();
+        grant.scope = "account:read keys:read keys:group".to_owned();
+        client.state.lock().unwrap().record = Some(Arc::new(grant));
+        assert!(client.status().can_change_key_group);
+        assert!(!client.status().can_create_keys);
+        for (read_back, lost, changed) in [
+            (5, true, true),
+            (5, false, true),
+            (4, false, false),
+            (3, true, false),
+        ] {
+            let (http, worker) = super::super::client::tests::key_change_fixture(read_back, lost);
+            client.client = http;
+            let result = client.change_key_group(11, Some(3), 5, 0).await;
+            assert_eq!(result.is_ok(), changed);
+            if let Ok(key) = result {
+                assert_eq!(key.group_id, Some(5));
+            }
+            worker.join().unwrap();
+        }
+    }
+    #[tokio::test]
+    async fn group_consent_cancel_keeps_previous_account_and_generation() {
+        let mut client = manager(false);
+        client.config.enabled = true;
+        let body = r#"{"code":0,"data":{"enabled":true,"protocolVersion":1,"supportedScopes":["keys:group"]}}"#;
+        let response=format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",body.len(),body);
+        let (http, worker) =
+            super::super::client::tests::response_fixture(Box::leak(response.into_boxed_str()));
+        client.client = http;
+        {
+            let mut state = client.state.lock().unwrap();
+            state.profile = Some(profile());
+            let mut grant = record();
+            grant.scope = "account:read keys:read keys:write".into();
+            state.record = Some(Arc::new(grant));
+        }
+        let attempt = client.group_consent(0).await.unwrap();
+        assert_eq!(
+            attempt.requested_scope,
+            "account:read keys:read keys:write keys:group"
+        );
+        client.cancel_group_consent(0);
+        assert!(attempt.wait().await.is_err());
+        assert!(
+            client.status().connected
+                && client.status().can_create_keys
+                && !client.status().can_change_key_group
+        );
+        assert_eq!(client.status().generation, 0);
+        worker.join().unwrap();
+    }
     #[test]
     fn late_cancel_preserves_connected_session_and_generation() {
         let manager = manager(false);
@@ -3202,7 +3434,7 @@ assert Handler.index == 11 and not Handler.failed
         manager.config.enabled = true;
         let capability = manager.capability();
         *manager.readiness.lock().await =
-            Some((std::time::Instant::now(), capability.clone(), true));
+            Some((std::time::Instant::now(), capability.clone(), true, false));
         let supported = manager.start().await.unwrap();
         assert_eq!(
             supported.requested_scope,
@@ -3212,10 +3444,12 @@ assert Handler.index == 11 and not Handler.failed
             std::time::Instant::now() - std::time::Duration::from_secs(61),
             capability.clone(),
             true,
+            false,
         ));
         let stale = manager.start().await.unwrap();
         assert_eq!(stale.requested_scope, "account:read keys:read");
-        *manager.readiness.lock().await = Some((std::time::Instant::now(), capability, false));
+        *manager.readiness.lock().await =
+            Some((std::time::Instant::now(), capability, false, false));
         let unavailable = manager.start().await.unwrap();
         assert_eq!(unavailable.requested_scope, "account:read keys:read");
     }

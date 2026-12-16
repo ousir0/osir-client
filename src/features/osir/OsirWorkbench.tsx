@@ -27,7 +27,6 @@ import {
   ChevronDown,
   Check,
   ReceiptText,
-  PanelsTopLeft,
 } from "lucide-react";
 import { providersApi, proxyApi } from "@/lib/api";
 import { toast } from "@/lib/toast";
@@ -84,8 +83,7 @@ import {
   type AccountProfile,
 } from "./accountApi";
 import { AccountOverview, AccountOverviewTools } from "./AccountOverview";
-import { OsirAnywhereEntry, OsirAnywhereProduct } from "./OsirAnywhereProduct";
-import { OsirAnywhereProvider } from "./useOsirAnywhere";
+import { QuickSetup } from "./QuickSetup";
 import { ToolLaunchButton } from "./ToolLaunchButton";
 import { ToolCloseButton } from "./ToolCloseButton";
 import {
@@ -137,7 +135,6 @@ import {
 type Page =
   | SupportedToolId
   | "overview"
-  | "anywhere"
   | "keys"
   | "subscriptions"
   | "usage"
@@ -153,11 +150,7 @@ type AccountAuthCapability = {
 const isTool = (s: Page): s is ToolId => TOOL_IDS.includes(s as ToolId);
 export const isDesktop = () => "__TAURI_INTERNALS__" in window;
 export default function OsirWorkbench() {
-  return (
-    <OsirAnywhereProvider desktop={isDesktop()}>
-      <OsirWorkbenchContent />
-    </OsirAnywhereProvider>
-  );
+  return <OsirWorkbenchContent />;
 }
 
 function OsirWorkbenchContent() {
@@ -568,6 +561,7 @@ function OsirWorkbenchContent() {
         const confirmed = await providersApi.delete(
           target.provider.id,
           target.tool,
+          true,
         );
         if (!confirmed)
           throw new Error("删除未确认完成，请刷新列表核对后重试。");
@@ -683,14 +677,6 @@ function OsirWorkbenchContent() {
           >
             <LayoutDashboard size={18} />
             总览
-          </button>
-          <button
-            aria-current={page === "anywhere" ? "page" : undefined}
-            className={page === "anywhere" ? "selected" : ""}
-            onClick={() => go("anywhere")}
-          >
-            <PanelsTopLeft size={18} />
-            Anywhere
           </button>
           <p id="osir-nav-tools-label">工具</p>
           <div
@@ -842,6 +828,17 @@ function OsirWorkbenchContent() {
           aria-label="工作台通知"
           data-osir-drag-region
         >
+          {desktop && connected && accountSession.data && (
+            <QuickSetup
+              key={accountSession.data.generation}
+              inventory={installedTools}
+              generation={accountSession.data.generation}
+              accountId={sidebarAccount?.id}
+              disabled={busy || managementBlocked || !!drawer}
+              refresh={refresh}
+              auto={page === "overview"}
+            />
+          )}
           <OsirAnnouncements variant="bell" />
         </div>
         <main id="content-area" className="osir-main" ref={contentRef}>
@@ -1684,7 +1681,6 @@ function OsirWorkbenchContent() {
                   </button>
                 </header>
                 <AccountOverview onNavigate={go} />
-                <OsirAnywhereEntry onDetails={() => go("anywhere")} />
                 <AccountOverviewTools
                   connections={overviewConnections}
                   onConfigure={(target) => {
@@ -1701,8 +1697,6 @@ function OsirWorkbenchContent() {
                   onOpenImage={connected ? openImageConfiguration : undefined}
                 />
               </>
-            ) : page === "anywhere" ? (
-              <OsirAnywhereProduct />
             ) : page === "claude-desktop" ? (
               <OsirClaudeDesktop
                 desktop={desktop}
@@ -1870,9 +1864,13 @@ function OsirWorkbenchContent() {
           <DialogHeader>
             <DialogTitle>删除本地供应商？</DialogTitle>
             <DialogDescription>
-              将删除“{deleteTarget?.provider.name}
-              ”的本地供应商记录，并由客户端移除相应聚合成员或本地工具配置；不会删除云端账户密钥。
-              当前连接或默认路由受保护，请先切换到其他供应商或恢复原生配置后再删除。
+              {deleteTarget &&
+              (providerInUse(deleteTarget.provider) ||
+                activeId === deleteTarget.provider.id ||
+                currentId === deleteTarget.provider.id)
+                ? "这家供应商正在使用。删除后，相关模型将不再可用，正在进行的对话可能会中断。"
+                : "如果这家供应商正在使用，删除可能会中断对话。"}
+              将移除“{deleteTarget?.provider.name}”的本地连接，保留云端密钥。
             </DialogDescription>
           </DialogHeader>
           {deleteError && (

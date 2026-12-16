@@ -20,7 +20,10 @@ const CLI_TOOLS: [&str; 12] = [
     "omp", "dsh",
 ];
 const INVENTORY_CONCURRENCY: usize = 2;
-const WORKBUDDY_DOWNLOAD_URL: &str = "https://www.workbuddy.ai/";
+const WORKBUDDY_DOWNLOAD_URL: &str = "https://www.workbuddy.cn/";
+#[path = "osir_workbuddy_install.rs"]
+mod buddy_install;
+pub use buddy_install::*;
 
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
@@ -199,152 +202,6 @@ pub async fn osir_desktop_runtime(app: tauri::AppHandle) -> Result<Vec<OsirToolD
     records.push(detect_desktop("dsh").await);
     refresh_runtime(&app, &mut records).await;
     Ok(records)
-}
-
-#[derive(Debug, Clone, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct OsirAnywhereLocalState {
-    pub status: &'static str,
-    pub installed: bool,
-    pub version: Option<String>,
-    pub revision: Option<u32>,
-    pub path: Option<String>,
-    pub error: Option<String>,
-    pub bundle_display_name: &'static str,
-    pub distribution: &'static str,
-    pub runtime_status: ToolRuntimeStatus,
-}
-
-/// Reports the locally detected OSIR Anywhere desktop app.
-#[tauri::command]
-pub async fn osir_anywhere_detect(app: tauri::AppHandle) -> OsirAnywhereLocalState {
-    #[cfg(any(target_os = "macos", target_os = "windows"))]
-    {
-        #[cfg(target_os = "macos")]
-        let detected = macos::detect_anywhere(&app).await;
-        #[cfg(target_os = "windows")]
-        let detected = {
-            let mut records = vec![windows::detect("osir-anywhere").await];
-            windows::refresh_runtime(&app, &mut records).await;
-            records.remove(0)
-        };
-        let mut status = match detected.status {
-            ToolStatus::Installed => "installed",
-            ToolStatus::NotInstalled => "not_installed",
-            ToolStatus::Error | ToolStatus::Unavailable => "error",
-        };
-        let mut error = detected.error;
-        let revision = if detected.installed && status == "installed" {
-            match (detected.path.as_deref(), detected.version.as_deref()) {
-                (Some(path), Some(version)) => {
-                    match super::osir_anywhere_install::local_revision(path, version) {
-                        Ok(revision) => Some(revision),
-                        Err(failure) => {
-                            status = "error";
-                            error = Some(failure);
-                            None
-                        }
-                    }
-                }
-                _ => {
-                    status = "error";
-                    error = Some("无法确认 Anywhere 安装版本，请修复安装".into());
-                    None
-                }
-            }
-        } else {
-            None
-        };
-        OsirAnywhereLocalState {
-            status,
-            installed: detected.installed,
-            version: detected.version,
-            revision,
-            path: detected.path,
-            error,
-            bundle_display_name: "OSIR Anywhere",
-            distribution: "osir_standalone",
-            runtime_status: detected.runtime_status,
-        }
-    }
-    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
-    {
-        let _ = app;
-        OsirAnywhereLocalState {
-            status: "unsupported",
-            installed: false,
-            version: None,
-            revision: None,
-            path: None,
-            error: Some("此系统尚不支持 OSIR Anywhere 本地检测".into()),
-            bundle_display_name: "OSIR Anywhere",
-            distribution: "osir_standalone",
-            runtime_status: ToolRuntimeStatus::Unavailable,
-        }
-    }
-}
-
-#[derive(Debug, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct OsirAnywhereCodexStatus {
-    pub configured: Option<bool>,
-    pub config_root: Option<String>,
-    pub connection_mode: &'static str,
-    pub proxy_running: Option<bool>,
-    pub cli_status: ToolStatus,
-    pub cli_version: Option<String>,
-}
-
-/// Advisory local metadata only. This does not authorize an Anywhere receiver
-/// or establish that a model request will succeed.
-#[tauri::command]
-pub async fn osir_anywhere_codex_status(
-    state: tauri::State<'_, crate::store::AppState>,
-) -> Result<OsirAnywhereCodexStatus, String> {
-    let (connection, cli) = tokio::join!(
-        crate::mode::controller::anywhere_codex_connection(state.inner()),
-        detect_cli("codex"),
-    );
-    let config_root = crate::codex_config::get_codex_config_dir()
-        .canonicalize()
-        .ok()
-        .filter(|path| path.is_absolute() && path.is_dir())
-        .and_then(|path| path.to_str().map(str::to_owned))
-        .filter(|path| !path.chars().any(char::is_control));
-    let (configured, connection_mode, proxy_running) =
-        connection.unwrap_or((None, "unavailable", None));
-    Ok(OsirAnywhereCodexStatus {
-        configured,
-        config_root,
-        connection_mode,
-        proxy_running,
-        cli_status: cli.status,
-        cli_version: cli.version,
-    })
-}
-
-/// Revalidates the fixed bundle path and bundle ID before asking Launch Services to open it.
-#[tauri::command]
-pub async fn osir_anywhere_launch(
-    app: tauri::AppHandle,
-    state: tauri::State<'_, crate::store::AppState>,
-) -> Result<OsirToolLaunch, String> {
-    crate::mode::anywhere_binding::publish(state.inner())
-        .await
-        .map_err(|_| "本机模型信息暂时无法更新，请重试".to_string())?;
-    #[cfg(target_os = "macos")]
-    {
-        super::osir_anywhere_handoff::launch(&app).await
-    }
-    #[cfg(target_os = "windows")]
-    {
-        windows::launch_desktop(&app, "osir-anywhere", false).await
-    }
-    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
-    {
-        let _ = app;
-        Err("此系统尚不支持 OSIR Anywhere 启动".into())
-    }
 }
 
 async fn detect_inventory() -> Vec<OsirToolDetection> {
@@ -538,21 +395,7 @@ fn cli_file_in_dirs(id: &str, dirs: &[PathBuf]) -> bool {
 
 #[cfg(target_os = "macos")]
 #[path = "osir_tools_macos.rs"]
-pub(super) mod macos;
-
-#[cfg(target_os = "macos")]
-pub(super) async fn handoff_dsh_runtime_status(app: &tauri::AppHandle) -> ToolRuntimeStatus {
-    let mut dsh = [macos::detect("dsh").await];
-    macos::refresh_runtime(app, &mut dsh).await;
-    dsh[0].runtime_status.clone()
-}
-
-#[cfg(target_os = "macos")]
-pub(super) async fn handoff_anywhere_bridge_ready() -> Result<bool, String> {
-    let bundle = macos::checked_launch_path("osir-anywhere").await?;
-    crate::dsh_config::desktop_bridge_ready(&bundle.join("Contents/Resources"))
-        .map_err(|error| error.to_string())
-}
+mod macos;
 
 #[cfg(target_os = "windows")]
 #[path = "osir_tools_windows.rs"]
@@ -699,28 +542,6 @@ pub async fn osir_launch_tool(
         return Err("命令行工具请在所选项目中新开终端".into());
     }
     #[cfg(target_os = "macos")]
-    if tool_id == "dsh" && target == "desktop" && crate::dsh_config::osir_bridge_enabled() {
-        let bundle = macos::checked_launch_path("osir-anywhere").await?;
-        let mut dsh = vec![macos::detect("dsh").await];
-        macos::refresh_runtime(&app, &mut dsh).await;
-        let running = match dsh[0].runtime_status {
-            ToolRuntimeStatus::Running => true,
-            ToolRuntimeStatus::Stopped => false,
-            ToolRuntimeStatus::Unavailable => {
-                return Err("无法确认 DeepSeek Harness 是否关闭，请重新检测".into())
-            }
-        };
-        let dsh_bundle = macos::checked_launch_path("dsh").await?;
-        let cli = crate::dsh_config::desktop_cli(&dsh_bundle).map_err(|error| error.to_string())?;
-        crate::dsh_config::prepare_desktop_bridge(
-            &bundle.join("Contents/Resources"),
-            &cli,
-            running,
-        )
-        .await
-        .map_err(|error| error.to_string())?;
-    }
-    #[cfg(target_os = "macos")]
     let result = if target == "desktop" {
         if tool_id == "workbuddy" {
             macos::launch_workbuddy(&app, restart).await
@@ -765,7 +586,13 @@ pub async fn osir_launch_workbuddy(
         INVENTORY_CACHE.invalidate().await;
         result
     }
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(windows)]
+    {
+        let result = windows::launch_desktop(&app, "workbuddy", restart.unwrap_or(false)).await;
+        INVENTORY_CACHE.invalidate().await;
+        result
+    }
+    #[cfg(not(any(target_os = "macos", windows)))]
     {
         let _ = (app, restart);
         Err("当前平台尚未接入 WorkBuddy 启动，请从系统应用列表打开".into())

@@ -121,13 +121,43 @@ pub struct ReleaseMetadata {
 /// Native-only capability; cannot be deserialized or constructed from IPC.
 /// This is only a full ZIP plan. No BinaryDelta executable is bundled, so delta
 /// entries are deliberately never selected, even when the engine prefers one.
+#[derive(Clone)]
 pub struct ReleasePlan {
+    object_sha256: Option<&'static str>,
     source: Source,
     metadata: ReleaseMetadata,
     url: String,
     signature: String,
 }
+/// The latest verified OSIR package can be used even when the upstream
+/// appcast cannot be reached. Only native metadata may address this bucket.
+/// Future builds can still supersede these objects via the live feeds.
+pub(super) fn object_release(arch: Architecture, current_build: u64) -> ReleasePlan {
+    let (cpu, full_size, sha256, signature) = match arch {
+        Architecture::Arm64 => ("arm64", 719001886, "aa2f69b873cb77fb5923325e4d74a68b2c59fac11f445a6e9a2705bb90670052", "8PGiW8VE1tqR3ZuizFTzpn+MeZK1Esz7kVxqpBjqIlc8+mnU9jIbaxCNtrO1MXlDzMRZVQEndocAtEO389ysCw=="),
+        Architecture::X86_64 => ("x64", 746234375, "c30d95fdf8203d34a04bece0f5a04bb491bc8a20a6eebed2e8fa231c8f1e4f7e", "OxZLiwi58jj5I5rVYEa4LmXVFoiovvKhOj72Z3kyEUAVsMua88wIP9xxdlYnaPBhMX1ucWv1B6wkCUqjLtzECw=="),
+    };
+    let build = 42895;
+    let version = "26.1212.42035";
+    ReleasePlan {
+        source: Source::OsirMirror,
+        url: format!("https://osirvedio.cn-nb1.rains3.com/osir-client/tool-mirrors/codex/{sha256}/ChatGPT-darwin-{cpu}-{version}.zip"),
+        signature: signature.into(),
+        object_sha256: Some(sha256),
+        metadata: ReleaseMetadata {
+            architecture: arch, build, version:version.into(), minimum_system_version:Some("13.0".into()),
+            published_at:Some("Wed, 16 Dec 2026 07:38:30 +0000".into()),full_size,
+            update_available:build>current_build,
+        }
+    }
+}
+
 impl ReleasePlan {
+    pub(super) fn for_target(&self, current_build: u64) -> Self {
+        let mut result = self.clone();
+        result.metadata.update_available = result.metadata.build > current_build;
+        result
+    }
     pub fn source(&self) -> Source {
         self.source
     }
@@ -138,7 +168,7 @@ impl ReleasePlan {
         &self.url
     }
     pub fn validate_redirect(&self, from: &str, to: &str, hop: usize) -> Result<()> {
-        if hop >= 5 {
+        if self.object_sha256.is_some() || hop >= 5 {
             return Err(ReleaseError::UrlPolicy);
         }
         artifact_url(from)?;
@@ -161,6 +191,12 @@ impl ReleasePlan {
             || bytes.len() as u64 > limits::MAX_PACKAGE_BYTES
         {
             return Err(ReleaseError::Size);
+        }
+        if let Some(expected) = self.object_sha256 {
+            use sha2::{Digest, Sha256};
+            if format!("{:x}", Sha256::digest(bytes)) != expected {
+                return Err(ReleaseError::Signature);
+            }
         }
         verify_sparkle(bytes, &self.signature).map_err(|_| ReleaseError::Signature)?;
         Ok(VerifiedArtifact {
@@ -216,6 +252,7 @@ pub fn parse_release(
         return Err(ReleaseError::Signature);
     }
     Ok(ReleasePlan {
+        object_sha256: None,
         source,
         metadata: ReleaseMetadata {
             architecture: arch,
@@ -244,6 +281,27 @@ mod tests {
             current,
         )
     }
+    #[test]
+    fn immutable_mirror_is_arch_bound_and_never_accepts_a_redirect_or_feed_override() {
+        for (arch, cpu) in [
+            (Architecture::Arm64, "arm64"),
+            (Architecture::X86_64, "x64"),
+        ] {
+            let p = object_release(arch, 0);
+            assert!(p.metadata().update_available);
+            assert!(p
+                .download_url()
+                .contains(&format!("/ChatGPT-darwin-{cpu}-")));
+            assert!(p.download_url().contains(p.object_sha256.unwrap()));
+            assert_eq!(STANDARD.decode(&p.signature).unwrap().len(), 64);
+            assert!(p
+                .validate_redirect(p.download_url(), p.download_url(), 0)
+                .is_err());
+            assert!(artifact_url(p.download_url()).is_err());
+            assert!(!p.for_target(p.metadata().build).metadata().update_available);
+        }
+    }
+
     #[test]
     fn snapshot_selects_full_without_delta_tool() {
         let p = parse(XML, 3511).unwrap();

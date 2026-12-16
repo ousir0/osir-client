@@ -13,6 +13,7 @@ pub async fn osir_workbuddy_config() -> Result<workbuddy::ConfigView, String> {
 /// IPC carries a key ID and model IDs; secrets and the destination stay native.
 #[tauri::command]
 pub async fn osir_workbuddy_save_models(
+    expected_group_id: Option<i64>,
     state: State<'_, OsirAccountState>,
     request: workbuddy::SaveRequest,
 ) -> Result<workbuddy::ConfigView, String> {
@@ -32,6 +33,9 @@ pub async fn osir_workbuddy_save_models(
     }
     check_connected(&state.auth, request.generation)?;
     let group_id = key.data.group_id;
+    if expected_group_id.is_some_and(|expected| expected != group_id.unwrap_or(0)) {
+        return Err("密钥分组已更改，请重新选择密钥和模型".into());
+    }
     let secret = key.data.into_active_secret().map_err(|e| e.to_string())?;
     let models = gateway::models_for_account_key(
         &secret,

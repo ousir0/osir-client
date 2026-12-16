@@ -137,7 +137,10 @@ function ModelSelectionDraft({
       setSelected(nextSelected);
       setDefaultModel(nextDefault);
       setDirty(
-        nextDefault !== saved.current.defaultModel ||
+        // Keep Undo available for an intentionally removed fetched row even
+        // when the remaining selection happens to equal the persisted list.
+        removed.current.size > 0 ||
+          nextDefault !== saved.current.defaultModel ||
           nextSelected.length !== saved.current.selected.length ||
           nextSelected.some(
             (id, index) => id !== saved.current.selected[index],
@@ -228,6 +231,7 @@ function ModelSelectionDraft({
                     className="osir-model-default"
                     disabled={
                       busy ||
+                      model === defaultModel ||
                       !selected.includes(model) ||
                       (verified !== null && !verified.includes(model))
                     }

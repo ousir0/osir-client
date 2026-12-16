@@ -118,7 +118,7 @@ fn processes(entries: &[Installation]) -> Result<Vec<Process>, String> {
             p.alive()
                 && entries
                     .iter()
-                    .any(|e| support::same_path(&p.image, &e.executable))
+                    .any(|e| support::same_path(&p.image, e.window_image()))
         })
         .collect())
 }
@@ -307,7 +307,7 @@ pub(crate) async fn launch_desktop(
         entries.iter().find(|e| {
             running
                 .iter()
-                .any(|p| support::same_path(&p.image, &e.executable))
+                .any(|p| support::same_path(&p.image, e.window_image()))
         })
     } else {
         entries.first()
@@ -320,7 +320,7 @@ pub(crate) async fn launch_desktop(
     if !already_running || restart {
         start(&chosen).await?;
     }
-    let deadline = Instant::now() + Duration::from_secs(8);
+    let deadline = Instant::now() + Duration::from_secs(if id == "workbuddy" { 25 } else { 8 });
     loop {
         let live = processes(std::slice::from_ref(&chosen))?;
         let (visible, foreground) = activate(&live)?;
@@ -407,6 +407,11 @@ pub(crate) async fn desktop_detection(
         message: "已检查当前 Windows 用户的 Codex Desktop 注册安装".into(),
         recovery_targets: Vec::new(),
     })
+}
+
+pub(super) async fn workbuddy_running() -> Result<bool, String> {
+    let entries = discover("workbuddy").await?;
+    Ok(!processes(&entries)?.is_empty())
 }
 
 pub(crate) async fn codex_running() -> Result<bool, String> {

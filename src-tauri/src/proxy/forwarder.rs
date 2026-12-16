@@ -48,8 +48,11 @@ use tokio::sync::RwLock;
 
 const PROXY_AUTH_PLACEHOLDER: &str = "PROXY_MANAGED";
 
-const OSIR_RESOLUTION_ERROR: &str =
-    "OSIR 托管凭据不可用，请在 OSIR 客户端打开当前连接并点击“恢复连接凭据”后重试；若仍失败，请检查账户连接和所选密钥。请求未切换供应商。";
+const OSIR_RESOLUTION_ERROR: &str = "无法读取当前连接，请在 OSIR 客户端检查供应商配置后重试。";
+
+fn osir_issue_message(issue: crate::error::OsirCredentialIssue) -> String {
+    format!("{issue}请求未切换供应商。")
+}
 
 /// Consume the materialized copy only at the auth boundary. Neither it nor the
 /// resolver's error (which may contain credentials) may escape into routing,
@@ -59,13 +62,19 @@ fn extract_osir_resolved_auth(
     resolved: Result<Provider, crate::error::AppError>,
     adapter: &dyn ProviderAdapter,
 ) -> Result<Option<AuthInfo>, ProxyError> {
-    let resolved =
-        resolved.map_err(|_| ProxyError::InvalidRequest(OSIR_RESOLUTION_ERROR.to_string()))?;
+    let resolved = resolved.map_err(|error| {
+        ProxyError::InvalidRequest(match error {
+            crate::error::AppError::OsirCredential(issue) => osir_issue_message(issue),
+            _ => OSIR_RESOLUTION_ERROR.to_string(),
+        })
+    })?;
     Ok(adapter.extract_auth(&resolved))
 }
 
 fn is_osir_resolution_error(error: &ProxyError) -> bool {
-    matches!(error, ProxyError::InvalidRequest(message) if message == OSIR_RESOLUTION_ERROR)
+    use crate::error::OsirCredentialIssue::*;
+    matches!(error, ProxyError::InvalidRequest(message) if message == OSIR_RESOLUTION_ERROR
+        || [Temporary, ConfirmAccess, Missing, Changed].into_iter().any(|i| *message == osir_issue_message(i)))
 }
 
 fn credential_failure(error: &ProxyError) -> bool {
@@ -4811,10 +4820,37 @@ mod tests {
                 format!("无效的请求: {OSIR_RESOLUTION_ERROR}")
             );
             assert!(!format!("{error:?}").contains("secret"));
-            assert!(error.to_string().contains("恢复连接凭据"));
+            assert!(!error.to_string().contains("恢复连接凭据"));
             assert_eq!(
                 forwarder.categorize_proxy_error(&error, &provider),
                 ErrorCategory::NonRetryable,
+            );
+        }
+    }
+
+    #[test]
+    fn osir_credential_messages_are_specific_and_never_fail_over() {
+        use crate::error::OsirCredentialIssue::*;
+        let forwarder = test_forwarder(Duration::ZERO, Duration::ZERO);
+        let provider = test_provider_with_type(None);
+        let adapter = get_adapter(&AppType::Claude).unwrap();
+        for (issue, action) in [
+            (Temporary, "稍后重试"),
+            (ConfirmAccess, "恢复连接凭据"),
+            (Missing, "重新选择密钥"),
+            (Changed, "检查密钥和分组"),
+        ] {
+            let error =
+                extract_osir_resolved_auth(Err(issue.into()), adapter.as_ref()).unwrap_err();
+            assert!(is_osir_resolution_error(&error));
+            assert!(error.to_string().contains(action));
+            assert_eq!(
+                error.to_string().contains("恢复连接凭据"),
+                issue == ConfirmAccess
+            );
+            assert_eq!(
+                forwarder.categorize_proxy_error(&error, &provider),
+                ErrorCategory::NonRetryable
             );
         }
     }

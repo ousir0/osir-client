@@ -115,7 +115,7 @@ export function ConnectionDrawer({
   const contextDirty =
     JSON.stringify(context) !== JSON.stringify(contextBase.current);
   const [busy, setBusy] = useState(false);
-  const [dirty, setDirty] = useState(false);
+  const [manualDirty, setManualDirty] = useState(false);
   const [error, setError] = useState("");
   const [source, setSource] = useState<"manual" | "account">(
     managed ? "account" : provider ? "manual" : initialSource,
@@ -197,8 +197,7 @@ export function ConnectionDrawer({
   const requestLeave = (action: () => void) => {
     if (pending.current) return;
     leaveAction.current = action;
-    if (dirty || contextDirty || accountDirty || keyCreationDirty)
-      setConfirmClose(true);
+    if (dirty || accountDirty || keyCreationDirty) setConfirmClose(true);
     else action();
   };
   const close = () => requestLeave(onClose);
@@ -210,17 +209,18 @@ export function ConnectionDrawer({
     !!provider &&
     (tool === "dsh" || usesProviderModelCatalog(tool)) &&
     value.model !== readConnection(provider, tool).model;
+  const dirty =
+    contextDirty ||
+    (managed
+      ? draft.name.trim() !== provider?.name ||
+        aggregationChanged(draft) ||
+        defaultChanged(draft) ||
+        catalogChanged
+      : manualDirty);
   const set = (key: keyof ConnectionDraft, value: string) => {
     const next = { ...draft, [key]: value };
     setDraft(next);
-    setDirty(
-      managed
-        ? next.name.trim() !== provider?.name ||
-            aggregationChanged(next) ||
-            defaultChanged(next) ||
-            catalogChanged
-        : true,
-    );
+    if (!managed) setManualDirty(true);
     if (key === "baseUrl" || key === "apiKey" || key === "protocol")
       setModels([]);
   };
@@ -262,7 +262,10 @@ export function ConnectionDrawer({
                 false,
                 undefined,
                 undefined,
-                { apiFormat, providerOrder: tool === "codex" },
+                {
+                  apiFormat,
+                  ...(tool === "codex" ? { providerOrder: true } : {}),
+                },
               );
       const modelIds = [
         ...new Set(
@@ -293,9 +296,13 @@ export function ConnectionDrawer({
             JSON.stringify(modelIds) !==
               JSON.stringify(modelNames(provider, tool));
           setCatalogChanged(changed);
-          setDirty(dirty || changed || defaultChanged(next));
+          if (
+            !managed &&
+            (changed || defaultChanged(next) || next.model !== draft.model)
+          )
+            setManualDirty(true);
         } else if (next.model !== draft.model) {
-          setDirty(true);
+          if (!managed) setManualDirty(true);
         }
       }
       if (!modelIds.length)
@@ -311,7 +318,7 @@ export function ConnectionDrawer({
     }
   }
   async function saveManagedSettings() {
-    if (pending.current || !managed || !provider || preview) return;
+    if (pending.current || !managed || !provider || preview || !dirty) return;
     reportBusy(true);
     setError("");
     try {
@@ -327,10 +334,22 @@ export function ConnectionDrawer({
       const latest = (await providersApi.getAll(tool))[provider.id];
       if (!latest?.meta?.osirBinding)
         throw new Error("此账户连接已变化，请关闭抽屉并刷新后重试。");
+      const rename = name !== provider.name;
+      if (rename && latest.name !== provider.name && latest.name !== name)
+        throw new Error("连接名称已更改，请刷新后再编辑。");
+      if (
+        (contextDirty || defaultChanged(draft) || catalogChanged) &&
+        (JSON.stringify(latest.meta.osirBinding.binding) !==
+          JSON.stringify(provider.meta?.osirBinding?.binding) ||
+          JSON.stringify(latest.meta.osirBinding.reference) !==
+            JSON.stringify(provider.meta?.osirBinding?.reference))
+      )
+        throw new Error("密钥或分组已更改，请重新打开连接并获取可用模型。");
       const configured = applyConnectionContext(
         {
           ...latest,
-          name,
+          settingsConfig: structuredClone(latest.settingsConfig),
+          name: rename ? name : latest.name,
           ...(tool === "codex" && aggregationChanged(draft)
             ? {
                 meta: {
@@ -362,9 +381,7 @@ export function ConnectionDrawer({
           readConnection(latest, tool).model !==
             readConnection(provider, tool).model ||
           JSON.stringify(modelNames(latest, tool)) !==
-            JSON.stringify(modelNames(provider, tool)) ||
-          JSON.stringify(latest.meta.osirBinding.reference) !==
-            JSON.stringify(provider.meta?.osirBinding?.reference)
+            JSON.stringify(modelNames(provider, tool))
         )
           throw new Error("连接已变化，请关闭抽屉并刷新后重试。");
         if (!models.includes(draft.model))
@@ -380,7 +397,6 @@ export function ConnectionDrawer({
       );
       if (!confirmed)
         throw new Error("保存未确认，请刷新供应商列表核对后重试。");
-      setDirty(false);
       const safe =
         tool === "dsh"
           ? (await providersApi.getAll(tool))[configured.id]
@@ -407,12 +423,7 @@ export function ConnectionDrawer({
               hideAggregationName: event.target.checked,
             };
             setDraft(next);
-            setDirty(
-              managed
-                ? next.name.trim() !== provider?.name ||
-                    aggregationChanged(next)
-                : true,
-            );
+            if (!managed) setManualDirty(true);
           }}
         />
         不显示聚合名称
@@ -812,7 +823,7 @@ export function ConnectionDrawer({
                   disabled={busy || preview}
                   onClick={() =>
                     requestLeave(() => {
-                      setDirty(false);
+                      setManualDirty(false);
                       setContext(contextBase.current);
                       setAccountDirty(false);
                       setCatalogChanged(false);
@@ -840,16 +851,7 @@ export function ConnectionDrawer({
                 <button
                   type="submit"
                   className="primary"
-                  disabled={
-                    busy ||
-                    preview ||
-                    !draft.name.trim() ||
-                    (draft.name.trim() === provider.name &&
-                      !aggregationChanged(draft) &&
-                      !defaultChanged(draft) &&
-                      !catalogChanged &&
-                      !contextDirty)
-                  }
+                  disabled={busy || preview || !draft.name.trim() || !dirty}
                 >
                   {busy ? "正在保存…" : "保存设置"}
                 </button>

@@ -129,6 +129,8 @@ struct StoredRecord {
     secret: String,
 }
 
+#[path = "group_sync.rs"]
+mod group_sync;
 pub struct KeyVault<B = NativeKeychain> {
     backend: B,
     service: String,
@@ -408,6 +410,89 @@ impl<B: CredentialBackend> KeyVault<B> {
         Ok(())
     }
 }
+/// Called only within the transaction for an explicit user deletion. An
+/// absent or malformed binding is never authority to remove another grant.
+/// Leave system Keychain rollback sources untouched. A tombstone prevents
+/// future automatic migration from bringing a deleted credential back.
+pub(crate) fn retire_deleted_binding(
+    tx: &rusqlite::Transaction<'_>,
+    app: &str,
+    id: &str,
+    raw_meta: &str,
+    vault: Option<&KeyVault<LocalCredentialBackend>>,
+) -> rusqlite::Result<()> {
+    use rusqlite::{params, OptionalExtension};
+    let Some(vault) = vault else {
+        return Ok(());
+    };
+    let Some(managed) = serde_json::from_str::<serde_json::Value>(raw_meta)
+        .ok()
+        .and_then(|meta| {
+            serde_json::from_value::<crate::provider::ManagedBinding>(
+                meta.get("osirBinding")?.clone(),
+            )
+            .ok()
+        })
+    else {
+        return Ok(());
+    };
+    let binding = &managed.binding;
+    if binding.provider_id != id
+        || binding.tool.app_name() != app
+        || vault.validate_binding(binding).is_err()
+        || managed.reference.validate().is_err()
+        || managed.source != crate::provider::AuthBindingSource::ManagedAccount
+    {
+        return Ok(());
+    }
+    let reference = managed.reference.id();
+    let used:bool=tx.query_row("SELECT EXISTS(SELECT 1 FROM providers WHERE CASE WHEN json_valid(meta) THEN
+         json_type(meta)!='object' OR (json_type(meta,'$.osirBinding') IS NOT NULL AND json_type(meta,'$.osirBinding')!='null' AND
+         (json_extract(meta,'$.osirBinding.reference.id') IS NULL OR json_extract(meta,'$.osirBinding.reference.id')=?1))
+         ELSE 1 END)",[reference],|r|r.get(0))?;
+    if used {
+        return Ok(());
+    }
+    let record: Option<Option<Vec<u8>>> = tx
+        .query_row(
+            "SELECT payload FROM osir_model_credentials WHERE service=?1 AND account=?2",
+            params![vault.service, reference],
+            |r| r.get(0),
+        )
+        .optional()?;
+    if let Some(Some(data)) = record {
+        if data.len() > MAX_RECORD
+            || !serde_json::from_slice::<StoredRecord>(&data).is_ok_and(|stored| {
+                stored.version == VERSION
+                    && stored.binding == *binding
+                    && stored.reference == managed.reference
+            })
+        {
+            return Ok(());
+        }
+    }
+    tx.execute(
+        "INSERT INTO osir_model_credentials(service,account,payload) VALUES(?1,?2,NULL)
+        ON CONFLICT(service,account) DO UPDATE SET payload=NULL",
+        params![vault.service, reference],
+    )?;
+    Ok(())
+}
+
+impl KeyTool {
+    pub(crate) fn app_name(self) -> &'static str {
+        match self {
+            Self::Codex => "codex",
+            Self::ClaudeCode => "claude",
+            Self::ClaudeDesktop => "claude-desktop",
+            Self::GeminiCli => "gemini",
+            Self::OpenCode => "opencode",
+            Self::DeepseekHarness => "dsh",
+            Self::AntigravityCli => "agy",
+        }
+    }
+}
+
 fn validate_secret(secret: &str) -> Result<(), KeyVaultError> {
     if secret.is_empty()
         || secret.len() > MAX_SECRET

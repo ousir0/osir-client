@@ -373,6 +373,7 @@ fn opencode_jsonc_provider_and_mcp_workflows_preserve_comments() {
     let source = r#"{
   /* 用户配置 */
   "model": "keep-this", // 默认模型
+  "small_model": "other/fast", // 保留其他模型
   "provider": {"opencode-go": {"options": {"apiKey": "old"}}},
   "mcp": {"existing": {"type": "local", "command": ["npx", "old"], "enabled": true}},
 }"#;
@@ -407,7 +408,11 @@ fn opencode_jsonc_provider_and_mcp_workflows_preserve_comments() {
         opencode_config::get_providers().unwrap()["opencode-go"]["options"]["apiKey"],
         "updated"
     );
+    assert!(fs::read_to_string(&path)
+        .unwrap()
+        .contains("\"model\": \"custom/test\", // 默认模型"));
     ProviderService::remove_from_live_config(&fixture.state, AppType::OpenCode, "custom").unwrap();
+    assert_eq!(opencode_config::get_default_model().unwrap(), None);
     ProviderService::delete(&fixture.state, AppType::OpenCode, "opencode-go").unwrap();
     assert!(opencode_config::get_providers().unwrap().is_empty());
 
@@ -437,7 +442,8 @@ fn opencode_jsonc_provider_and_mcp_workflows_preserve_comments() {
     assert!(opencode_config::get_mcp_servers().unwrap().is_empty());
     let saved = fs::read_to_string(&path).unwrap();
     assert!(saved.contains("/* 用户配置 */"));
-    assert!(saved.contains("\"model\": \"custom/test\", // 默认模型"));
+    assert!(saved.contains("\"small_model\": \"other/fast\", // 保留其他模型"));
+    assert!(!saved.contains("custom/test"));
     assert_eq!(fs::read_to_string(&fixture.config_path).unwrap(), other);
 }
 

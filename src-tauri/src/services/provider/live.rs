@@ -812,8 +812,15 @@ pub(crate) fn write_live_snapshot(app_type: &AppType, provider: &Provider) -> Re
 fn sync_all_providers_to_live(state: &AppState, app_type: &AppType) -> Result<(), AppError> {
     let providers = state.db.get_all_providers(app_type.as_str())?;
     let mut synced_count = 0usize;
+    let mut failed_ids = Vec::new();
 
     for provider in providers.values() {
+        // OMO presets are written to their own files by OmoService.
+        if matches!(app_type, AppType::OpenCode)
+            && matches!(provider.category.as_deref(), Some("omo" | "omo-slim"))
+        {
+            continue;
+        }
         if provider
             .meta
             .as_ref()
@@ -823,19 +830,29 @@ fn sync_all_providers_to_live(state: &AppState, app_type: &AppType) -> Result<()
             continue;
         }
 
-        if let Err(e) = write_live_for_state(state, app_type, provider) {
+        if write_live_for_state(state, app_type, provider).is_err() {
             log::warn!(
-                "Failed to sync {:?} provider '{}' to live: {e}",
+                "Failed to sync {:?} provider '{}' to live",
                 app_type,
                 provider.id
             );
+            failed_ids.push(provider.id.as_str());
             continue;
         }
         synced_count += 1;
     }
 
     log::info!("Synced {synced_count} {app_type:?} providers to live config");
-    Ok(())
+    if failed_ids.is_empty() {
+        Ok(())
+    } else {
+        let ids = failed_ids.join(", ");
+        Err(AppError::localized(
+            "provider.sync.failed",
+            format!("无法应用以下供应商的配置：{ids}。请检查配置后重试。"),
+            format!("Could not apply these providers: {ids}. Check their settings and try again."),
+        ))
+    }
 }
 
 /// 把累加式应用的全部供应商同步到 live，再重投影它的 MCP。
@@ -843,14 +860,17 @@ pub(crate) fn sync_additive_app_to_live(
     state: &AppState,
     app_type: &AppType,
 ) -> Result<(), AppError> {
-    sync_all_providers_to_live(state, app_type)?;
+    let providers = sync_all_providers_to_live(state, app_type);
 
     // 本函数语义是"把这个应用同步到 live"，MCP 重投影也只针对该应用；
     // 全量 sync_all_enabled 会把无关应用的 live 损坏牵连进来。投影失败
     // 上抛（不降级）：这里没有已变更的 DB 状态需要保护，调用方重试即可。
-    McpService::sync_enabled_for_app(state, app_type)?;
-
-    Ok(())
+    let mcp = McpService::sync_enabled_for_app(state, app_type);
+    match (providers, mcp) {
+        (Ok(()), Ok(())) => Ok(()),
+        (Err(error), Ok(())) | (Ok(()), Err(error)) => Err(error),
+        (Err(providers), Err(mcp)) => Err(AppError::Message(format!("{providers}; MCP: {mcp}"))),
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1305,6 +1325,14 @@ pub fn should_import_default_config_on_startup(
         return Ok(false);
     }
 
+    if state
+        .db
+        .get_setting(&format!("osir.skip_startup_import.{}", app_type.as_str()))?
+        .as_deref()
+        == Some("1")
+    {
+        return Ok(false);
+    }
     Ok(!state.db.has_any_provider_for_app(app_type.as_str())?)
 }
 

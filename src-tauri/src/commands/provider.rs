@@ -278,15 +278,24 @@ pub async fn get_provider_editor_view(
 }
 
 #[tauri::command]
-pub fn delete_provider(
-    state: State<'_, AppState>,
+pub async fn delete_provider(
+    app_handle: tauri::AppHandle,
     app: String,
     id: String,
+    confirm_in_use: Option<bool>,
 ) -> Result<bool, String> {
     let app_type = AppType::from_str(&app).map_err(|e| e.to_string())?;
-    ProviderService::delete(state.inner(), app_type, &id)
-        .map(|_| true)
-        .map_err(|e| e.to_string())
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app_handle.state::<AppState>();
+        let result = if confirm_in_use == Some(true) {
+            ProviderService::delete_confirmed(state.inner(), app_type, &id)
+        } else {
+            ProviderService::delete(state.inner(), app_type, &id)
+        };
+        result.map(|_| true).map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|_| "删除未完成，请刷新后重试。".to_string())?
 }
 
 #[tauri::command]

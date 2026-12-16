@@ -138,6 +138,7 @@ test("private source export rejects credential files and personal homes", () => 
     "apple.p12",
     "src-tauri/resources/products/osir-anywhere/release-private.key",
     ".git/config",
+    "src/.DS_Store",
     "src/../.osir-dev-home/account.json",
     ".osir-dev-home/state",
     "node_modules/package/index.js",
@@ -150,7 +151,6 @@ test("private source export rejects credential files and personal homes", () => 
     ".github/workflows/osir-windows-release.yml",
     ".github/workflows/osir-macos-arm-release.yml",
     "src-tauri/src/database/upstream_v26_schema.sql",
-    "src-tauri/resources/products/osir-anywhere/release-public.pub",
   ])
     assert.equal(validateSnapshotPath(path), path);
 });
@@ -158,14 +158,15 @@ test("private source export rejects credential files and personal homes", () => 
 test("release source manifest includes all Rust compile-time fixtures", () => {
   const snapshot = sourceSnapshot();
   assert.ok(
+    snapshot.provenance.inputs.excludedDirectoryNames.includes(".DS_Store"),
+  );
+  assert.ok(
     snapshot.provenance.inputs.directories.includes("tests/fixtures/sessions"),
   );
   for (const path of [
     "tests/config/claudeKeyFields.json",
     "tests/fixtures/copilot-endpoint-cases.json",
     "src-tauri/src/database/upstream_v26_schema.sql",
-    "src-tauri/resources/products/osir-anywhere/release-public.pub",
-    "src-tauri/resources/products/osir-anywhere/manifest.dev.json",
     ".github/workflows/osir-macos-arm-release.yml",
     "scripts/osir-release-ci.test.mjs",
   ])

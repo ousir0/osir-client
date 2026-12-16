@@ -457,7 +457,8 @@ pub(crate) fn transaction(
         None
     };
     if record.applying
-        || !matches_except_catalog(&app, &record, replaced_catalog.as_deref()).map_err(|_| fail())?
+        || !matches_except_catalog(&app, &record, replaced_catalog.as_deref())
+            .map_err(|_| fail())?
     {
         return Err(fail());
     }
@@ -628,14 +629,36 @@ pub(super) fn restore_to(
     app: &AppType,
     mode: &ModeState,
 ) -> Result<bool, String> {
+    restore_guarded(state, app, mode, false)
+}
+
+pub(super) fn restore_before_removal(
+    state: &AppState,
+    app: &AppType,
+    mode: &ModeState,
+) -> Result<bool, String> {
+    restore_guarded(state, app, mode, true)
+}
+
+fn restore_guarded(
+    state: &AppState,
+    app: &AppType,
+    mode: &ModeState,
+    removing: bool,
+) -> Result<bool, String> {
     let Some(record) = read(app)? else {
         return Ok(false);
     };
+    if removing && !record.active {
+        return Ok(false);
+    }
     if record.applying || !matches(app, &record)? {
         return Err(failure());
     }
+    // A confirmed removal may undo creation of a file whose digest still
+    // matches our write. Normal login restoration still needs an original.
     // Missing originals are not a license to turn an empty file into a login.
-    if !record.files.iter().any(|f| f.before.is_some()) {
+    if !removing && !record.files.iter().any(|f| f.before.is_some()) {
         return Err(failure());
     }
     let files: Vec<_> = record

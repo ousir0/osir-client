@@ -1,3 +1,4 @@
+import { createPortal } from "react-dom";
 import { useEffect, useRef, useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { invoke } from "@tauri-apps/api/core";
@@ -33,6 +34,7 @@ type DesktopDetection = {
 type ReleaseCheck = {
   source?: CodexInstallSource;
   actualSource?: CodexInstallSource;
+  githubMirror?: boolean;
   highestDetectedBuild?: number | null;
   comparisonComplete?: boolean;
   installedBuild: number | null;
@@ -146,10 +148,14 @@ const phaseDetails = (phase: string) =>
 
 export function CodexDesktopPanel({
   desktop,
+  setupFooter,
+  onInstalled,
   onBusyChange,
   onNavigationBlockedChange,
 }: {
   desktop: boolean;
+  setupFooter?: HTMLElement | null;
+  onInstalled?: () => void;
   onBusyChange?: (busy: boolean) => void;
   onNavigationBlockedChange?: (blocked: boolean) => void;
 }) {
@@ -185,6 +191,7 @@ export function CodexDesktopPanel({
     targetPath: string;
     installedBuild: number | null;
     actualSource: CodexInstallSource;
+    githubMirror?: boolean;
   } | null>(null);
   const [restorePoint, setRestorePoint] = useState<
     ReleaseCheck["restorePoints"][number] | null
@@ -330,7 +337,10 @@ export function CodexDesktopPanel({
         setOperationKind("other");
       } else {
         toast.success(notice);
-        if (kind === "install") setInstallOutcome("completed");
+        if (kind === "install") {
+          setInstallOutcome("completed");
+          onInstalled?.();
+        }
       }
     } catch (error) {
       const detail = connectionError(error);
@@ -601,42 +611,106 @@ export function CodexDesktopPanel({
       ].includes(phase),
     );
   const confirmationOpen = !!installConfirmation || !!restorePoint;
+  const checkedTarget = useRef<string>();
+  useEffect(() => {
+    if (
+      !onInstalled ||
+      !desktop ||
+      active ||
+      confirmationOpen ||
+      !detection.isSuccess ||
+      detection.isFetching ||
+      !local.isSuccess ||
+      local.isFetching ||
+      local.data.recoveryRequired
+    )
+      return;
+    const key = JSON.stringify([source, targetPath]);
+    if (checkedTarget.current === key) return;
+    checkedTarget.current = key;
+    if (!release && !releaseQuery.isFetching) void run(check);
+  }, [
+    !!onInstalled,
+    desktop,
+    active,
+    confirmationOpen,
+    detection.isSuccess,
+    detection.isFetching,
+    local.isSuccess,
+    local.isFetching,
+    local.data,
+    source,
+    targetPath,
+    release,
+    releaseQuery.isFetching,
+  ]);
+  const installButton = release && (
+    <button
+      type="button"
+      className="primary"
+      disabled={active || confirmationOpen || !canInstall}
+      onClick={() => {
+        if (!canInstall || !local.data) return;
+        setFailed(false);
+        setMessage("");
+        setInstallConfirmation({
+          source,
+          build: release.release.build,
+          version: release.release.version,
+          targetPath: local.data.targetPath,
+          installedBuild: local.data.installedBuild,
+          actualSource: release.actualSource ?? source,
+          githubMirror: release.githubMirror,
+        });
+      }}
+    >
+      <Download size={14} aria-hidden="true" />
+      {systemInstall
+        ? "打开 Microsoft Store"
+        : local.data?.installedBuild
+          ? "更新 Codex"
+          : "下载并安装"}
+    </button>
+  );
   return (
     <section
       className="osir-desktop-panel osir-managed-desktop"
       aria-label="Codex Desktop 安装状态"
     >
-      <header className="osir-desktop-heading">
-        <SupportedToolIcon id="codex" size={28} decorative />
-        <div>
-          <h2>Codex Desktop</h2>
-          <p className="osir-desktop-note">
-            {systemInstall
-              ? "检测本机版本，通过 Microsoft Store 安装或更新 Codex。"
-              : windowsPackageInstall
-                ? "检测本机版本，通过 Windows 安装服务安装或更新 Codex。"
-                : "检测本机版本，下载或更新 Codex。"}
-          </p>
-        </div>
-        <button
-          type="button"
-          onClick={() => {
-            void detection.refetch();
-            void local.refetch();
-          }}
-          disabled={
-            !desktop ||
-            detection.isFetching ||
-            local.isFetching ||
-            active ||
-            confirmationOpen
-          }
-          aria-label="刷新 Desktop 安装状态"
-        >
-          <RefreshCw size={14} aria-hidden="true" />
-          重新检测
-        </button>
-      </header>
+      {!onInstalled && (
+        <header className="osir-desktop-heading">
+          <SupportedToolIcon id="codex" size={28} decorative />
+          <div>
+            <h2>Codex Desktop</h2>
+            <p className="osir-desktop-note">
+              {systemInstall
+                ? "检测本机版本，通过 Microsoft Store 安装或更新 Codex。"
+                : windowsPackageInstall
+                  ? "检测本机版本，通过 Windows 安装服务安装或更新 Codex。"
+                  : "检测本机版本，下载或更新 Codex。"}
+            </p>
+          </div>
+          <button
+            type="button"
+            hidden={!!onInstalled}
+            onClick={() => {
+              void detection.refetch();
+              void local.refetch();
+            }}
+            disabled={
+              !desktop ||
+              detection.isFetching ||
+              local.isFetching ||
+              active ||
+              confirmationOpen
+            }
+            aria-label="刷新 Desktop 安装状态"
+          >
+            <RefreshCw size={14} aria-hidden="true" />
+            重新检测
+          </button>
+        </header>
+      )}
       <div className="osir-desktop-overview">
         <div className="osir-desktop-current" aria-label="当前版本">
           <span className="osir-desktop-note">当前安装版本</span>
@@ -668,11 +742,7 @@ export function CodexDesktopPanel({
             }}
           >
             <option value="auto">自动选择</option>
-            {!systemInstall && (
-              <option value="osir_mirror">
-                {windowsPackageInstall ? "GitHub 镜像" : "OSIR 下载源"}
-              </option>
-            )}
+            {!systemInstall && <option value="osir_mirror">OSIR 下载源</option>}
             <option value="official">官方更新源</option>
           </select>
         </label>
@@ -715,8 +785,7 @@ export function CodexDesktopPanel({
                 {release.release.version} · 构建 {release.release.build}
               </strong>
               <span>
-                {windowsPackageInstall &&
-                (release.actualSource ?? source) === "osir_mirror"
+                {windowsPackageInstall && release.githubMirror
                   ? "GitHub 镜像"
                   : CODEX_INSTALL_SOURCES[release.actualSource ?? source]}{" "}
                 · 约 {Math.ceil(release.release.fullSize / 1024 / 1024)} MB
@@ -744,45 +813,23 @@ export function CodexDesktopPanel({
               <RefreshCw size={14} aria-hidden="true" />
               检查更新
             </button>
-            {release && (
-              <button
-                type="button"
-                className="primary"
-                disabled={active || confirmationOpen || !canInstall}
-                onClick={() => {
-                  if (!canInstall || !local.data) return;
-                  setFailed(false);
-                  setMessage("");
-                  setInstallConfirmation({
-                    source,
-                    build: release.release.build,
-                    version: release.release.version,
-                    targetPath: local.data.targetPath,
-                    installedBuild: local.data.installedBuild,
-                    actualSource: release.actualSource ?? source,
-                  });
-                }}
-              >
-                <Download size={14} aria-hidden="true" />
-                {systemInstall
-                  ? "打开 Microsoft Store"
-                  : local.data?.installedBuild
-                    ? "更新 Codex"
-                    : "下载并安装"}
-              </button>
+            {setupFooter
+              ? createPortal(installButton, setupFooter)
+              : installButton}
+            {!onInstalled && (
+              <ToolLaunchButton
+                tool="codex"
+                installation={currentCodex}
+                desktop={desktop}
+                disabled={
+                  active ||
+                  confirmationOpen ||
+                  tools.isError ||
+                  tools.isPending ||
+                  local.data?.recoveryRequired === true
+                }
+              />
             )}
-            <ToolLaunchButton
-              tool="codex"
-              installation={currentCodex}
-              desktop={desktop}
-              disabled={
-                active ||
-                confirmationOpen ||
-                tools.isError ||
-                tools.isPending ||
-                local.data?.recoveryRequired === true
-              }
-            />
           </div>
           {local.isPending && (
             <p role="status" className="osir-desktop-note">
@@ -1085,7 +1132,7 @@ export function CodexDesktopPanel({
               systemInstall
                 ? "安装和更新由 Microsoft Store 完成，完成后请返回重新检测。"
                 : windowsPackageInstall
-                  ? `将从${installConfirmation?.actualSource === "osir_mirror" ? "GitHub 镜像" : "官方源"}下载并验证约 ${Math.ceil((release?.release.fullSize ?? 0) / 1024 / 1024)} MB 的安装包，再由 Windows 为当前用户安装或更新 Codex。请先退出 Codex。${failed && message ? "\n" + message : ""}`
+                  ? `将从${installConfirmation?.githubMirror ? "GitHub 镜像" : installConfirmation?.actualSource === "osir_mirror" ? "OSIR 下载源" : "官方源"}下载并验证约 ${Math.ceil((release?.release.fullSize ?? 0) / 1024 / 1024)} MB 的安装包，再由 Windows 为当前用户安装或更新 Codex。请先退出 Codex。${failed && message ? "\n" + message : ""}`
                   : `将从${installConfirmation ? CODEX_INSTALL_SOURCES[installConfirmation.actualSource] : ""}下载 ${installConfirmation?.version ?? ""}（构建 ${installConfirmation?.build ?? ""}），安装至 ${installConfirmation?.targetPath ?? ""}。请先退出此 Codex；更新前会备份现有版本，并保留会话与配置。${failed && message ? "\n" + message : ""}`
             }
             confirmText={systemInstall ? "打开商店" : "确认安装"}

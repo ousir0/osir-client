@@ -7,6 +7,7 @@ fn installed() -> Installation {
         root: r"C:\Program Files\WindowsApps\OpenAI.Codex_fixture".into(),
         executable: r"C:\Program Files\WindowsApps\OpenAI.Codex_fixture\app\ChatGPT.exe".into(),
         relative: "app/ChatGPT.exe".into(),
+        window_executable: None,
         version: "26.1027.30824.22943".into(),
         family: Some("OpenAI.Codex_2p2nqsd0c76g0".into()),
         app_id: Some("App".into()),
@@ -227,4 +228,52 @@ async fn real_registered_codex_query_returns_verified_entries_or_explicit_absenc
     // An empty runner only covers absence; report real installed-tool coverage
     // separately instead of treating this test as evidence of installation.
     eprintln!("Registered Codex installations observed: {}", entries.len());
+}
+
+#[test]
+fn workbuddy_user_install_is_identified_by_the_signed_launcher() {
+    let mut item = Installation {
+        root: r"C:\Users\Example\AppData\Local\Programs\WorkBuddy".to_owned(),
+        executable: r"C:\Users\Example\AppData\Local\Programs\WorkBuddy\WorkBuddy.exe".to_owned(),
+        relative: "WorkBuddy.exe".into(),
+        window_executable: None,
+        version: "5.13.1.0".into(),
+        publisher: "Tencent Technology (Shenzhen) Company Limited".into(),
+        package: None,
+        family: None,
+        app_id: None,
+        protocol: false,
+    };
+    assert!(item.validate("workbuddy").is_ok());
+    assert_eq!(item.window_image(), item.executable);
+    let image = format!(r"{}\versions\5.13.1\WorkBuddy-app.exe", item.root);
+    item.window_executable = Some(image.clone());
+    assert!(item.validate("workbuddy").is_ok());
+    assert_eq!(item.window_image(), image);
+    for other in [
+        image.replace("5.13.1", "5.13.2"),
+        image.replace("Example", "Other"),
+        image.replace("-app", "-other"),
+    ] {
+        let mut invalid = item.clone();
+        invalid.window_executable = Some(other);
+        assert!(invalid.validate("workbuddy").is_err());
+    }
+    let mut codex = installed();
+    codex.window_executable = Some(image);
+    assert!(codex.validate("codex").is_err());
+    assert!(WORKBUDDY_DISCOVERY.contains("$windowSignature.Status"));
+    assert!(WORKBUDDY_DISCOVERY.contains("$v.ProductVersion -ne $version"));
+    assert!(item.validate("claude-desktop").is_err());
+    assert!(WORKBUDDY_DISCOVERY.contains("DisplayIcon"));
+    assert!(WORKBUDDY_DISCOVERY.contains("Get-AuthenticodeSignature"));
+    assert!(!WORKBUDDY_DISCOVERY.contains("Start-Process"));
+    item.publisher.push_str(" Other");
+    assert!(item.validate("workbuddy").is_err());
+    item.publisher = "Tencent Technology (Shenzhen) Company Limited".into();
+    item.version = "5.13.1+".into();
+    assert!(item.validate("workbuddy").is_err());
+    item.version = "5.13.1".into();
+    item.app_id = Some("App".into());
+    assert!(item.validate("workbuddy").is_err());
 }

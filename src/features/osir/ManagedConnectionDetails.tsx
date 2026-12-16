@@ -196,14 +196,20 @@ export function ManagedConnectionDetails({
       return details(reply, generation, provider.id, keyId, groupId);
     },
     enabled: readable && visible,
-    retry: false,
-    retryOnMount: false,
+    retry: (attempt, error) =>
+      attempt < 1 &&
+      (error instanceof Error ? error.message : error) ===
+        "账户密钥信息读取失败，请稍后重试",
+    retryDelay: 5250,
+    retryOnMount: true,
     staleTime: 180_000,
     gcTime: 300_000,
     refetchOnWindowFocus: false,
-    refetchOnReconnect: false,
+    refetchOnReconnect: (query) => query.state.status === "error",
   });
-  const metadata = readable && !query.isError ? query.data : undefined;
+  // Keep the last successful, account- and binding-scoped names across a
+  // transient read error. Never retain another account's result.
+  const metadata = readable ? query.data : undefined;
   async function recoverCredential() {
     if (!native || preview || !visible || busy || pending.current) return;
     pending.current = true;
@@ -264,7 +270,7 @@ export function ManagedConnectionDetails({
             : null) ||
           "密钥标识暂不可用"}
       </p>
-      <p>已有密钥的分组只读。更换账户密钥后，所属分组随所选密钥更新。</p>
+      <p>已有密钥的分组只读。可在右上角的快速配置中切换分组。</p>
       {!preview && native && (
         <div>
           <button
@@ -299,7 +305,9 @@ export function ManagedConnectionDetails({
         <p role="status">正在读取密钥与分组名称…</p>
       ) : readable && query.isError ? (
         <p role="alert" className="osir-error">
-          账户连接详情读取失败。
+          {metadata
+            ? "暂时无法更新分组，显示上次读取的结果。"
+            : "账户连接详情读取失败。"}
           <button type="button" onClick={() => void query.refetch()}>
             重试读取详情
           </button>

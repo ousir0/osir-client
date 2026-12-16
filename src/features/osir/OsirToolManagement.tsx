@@ -217,12 +217,14 @@ function cliDetectionMessage(error: unknown, needsRepair: boolean) {
 }
 
 export function CliManagement({
+  guided = false,
   onBlockedChange,
   toolIds = TOOL_MANAGEMENT_NAMES,
   showLifecycleResults = true,
   showUpgradeConfirmation = true,
 }: {
   onBlockedChange: (value: boolean) => void;
+  guided?: boolean;
   toolIds?: readonly ToolName[];
   showLifecycleResults?: boolean;
   /** Disable when the surrounding ToolUpdatesProvider owns this dialog. */
@@ -231,9 +233,17 @@ export function CliManagement({
   const tools = useToolManagement();
   const [launchBusy, setLaunchBusy] = useState(false);
   useEffect(() => {
-    onBlockedChange(!!tools.pendingUpgrade || launchBusy);
+    onBlockedChange(
+      !!tools.pendingUpgrade || launchBusy || (guided && tools.isAnyBusy),
+    );
     return () => onBlockedChange(false);
-  }, [tools.pendingUpgrade, launchBusy, onBlockedChange]);
+  }, [
+    tools.pendingUpgrade,
+    launchBusy,
+    onBlockedChange,
+    guided,
+    tools.isAnyBusy,
+  ]);
   return (
     <div className="osir-management-cli">
       <div className="osir-management-tool-heading">
