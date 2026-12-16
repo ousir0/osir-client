@@ -55,7 +55,7 @@ env:
 jobs:
   windows:
     if: ${{ !inputs.macos_only }}
-    runs-on: ${{ matrix.scenario == 'codex' && 'windows-2025' || 'windows-2022' }}
+    runs-on: ${{ (matrix.scenario == 'codex' || matrix.scenario == 'msix-compare') && 'windows-2025' || 'windows-2022' }}
     timeout-minutes: 70
     strategy:
       fail-fast: false
@@ -118,6 +118,11 @@ jobs:
           if ($env:BASELINE_PREFLIGHT_ONLY -eq 'true' -and $env:TEST_SCENARIO -eq 'healthy-node') {
             & ./harness/diagnostics/client-update-013/claude-preflight.ps1
             exit
+          }
+          if ($env:TEST_SCENARIO -eq 'msix-compare') {
+            if ($env:OSIR_PUBLIC_FEED -eq 'true' -or $env:BASELINE_PREFLIGHT_ONLY -eq 'true') { throw 'Candidate checks only' }
+            & powershell.exe -NoLogo -NonInteractive -NoProfile -File './harness/diagnostics/client-update-013/codex-msix-compare.ps1'
+            exit $LASTEXITCODE
           }
           & ./harness/diagnostics/client-update-013/windows.ps1 -Scenario $env:TEST_SCENARIO -Candidate ./candidate -Schema ./frozen/src-tauri/src/database/upstream_v31_schema.sql -OriginalRun $env:ORIGINAL_RUN -BaselinePreflight:($env:BASELINE_PREFLIGHT_ONLY -eq 'true')
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
