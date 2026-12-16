@@ -52,6 +52,7 @@ try{
    assert.equal((await inspect()).installedBuild,null);
    const current = (await invoke('osir_detect_tools')).find(t=>t.id==='codex');
    assert.equal(current?.status,'not_installed');
+   async function inspectSource() {
    const check=await invoke('osir_codex_install_check',{source});
    assert.equal(check.installMethod,'windows_msix');
    assert.equal(check.source,source);
@@ -64,15 +65,53 @@ try{
    assert.equal(check.release.updateAvailable,true);
    evidence.bytes=check.release.fullSize;
    console.log('Downloading verified x64 MSIX from the OSIR object mirror');
+    return check;
+   }
+   const args = check => ({
+     source,expectedBuild:check.release.build,targetPath:check.targetPath,
+     expectedInstalledBuild:check.installedBuild,expectedSource:check.actualSource,
+   });
+   const prior=await inspectSource();
+   console.log('Validate cancellation during an actual transfer on a clean target');
+   const stopped=invoke('osir_codex_install_start',args(prior),35*60*1000).then(
+     ()=>{throw new Error('Cancellation test completed an installation');},
+     err=>{if(!String(err).includes('操作已取消'))throw err;return true;},
+   );
+   const deadline=Date.now()+180000;
+   const cancelAtByte=async()=>{
+    while(Date.now()<deadline){
+     const state=await invoke('osir_codex_install_status');
+     if(state?.phase==='downloading' && state.download?.received>0) {
+       assert.equal(state.download.total,prior.release.fullSize);
+       assert.equal(await invoke('osir_codex_install_cancel',{operationId:'stale'}),false);
+       assert.equal(await invoke('osir_codex_install_cancel',{operationId:state.operationId}),true);
+       return state;
+     }
+     await delay(125);
+    }
+    throw Error('No byte progress received');
+   };
+   const [cancelState]=await Promise.all([cancelAtByte(),stopped]);
+   assert.equal((await invoke('osir_codex_install_status')).operationId,null);
+   assert.equal((await inspect()).installedBuild,null);
+   evidence.cancelledAt=cancelState.download.received;
+   const check=await inspectSource();
+   console.log('Retrying as a new operation');
+   let lastBytes=0;
+   let samples=0;
    const phases=new Set();
    let done=false;
-   const install=invoke('osir_codex_install_start',{
-    source,expectedBuild:check.release.build,targetPath:check.targetPath,
-    expectedInstalledBuild:check.installedBuild,expectedSource:check.actualSource,
-   },35*60*1000).finally(()=>{done=true;});
+   const install=invoke('osir_codex_install_start',args(check),35*60*1000).finally(()=>{done=true;});
    const monitor=async()=>{
     while(!done) {
      const state=await invoke('osir_codex_install_status');
+     if(state?.phase==='downloading' && state.download) {
+       assert.notEqual(state.operationId,cancelState.operationId);
+       assert.equal(state.download.total,check.release.fullSize);
+       assert.ok(state.download.received>=0 && state.download.received<=state.download.total);
+       if(state.download.received>lastBytes) samples++;
+       lastBytes=state.download.received;
+     }
      if(state?.phase&&!phases.has(state.phase)){
       console.log('Observed stage:',state.phase);
       phases.add(state.phase);
@@ -84,6 +123,9 @@ try{
    assert.equal(report.installed,true);
    assert.equal(report.step,'completed');
    assert.equal(report.build,targetBuild);
+   assert.ok(samples>0);
+   assert.ok(phases.has('downloading'));
+   evidence.samples=samples;
    evidence.phases=Array.from(phases);
   }
   const local=await inspect();

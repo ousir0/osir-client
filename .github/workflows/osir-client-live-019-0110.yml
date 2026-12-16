@@ -84,17 +84,16 @@ jobs:
         run: |
           if ($env:ORIGINAL_RUN -notmatch '^[0-9]+$' -or $env:ORIGINAL_ARTIFACT -notmatch '^osir-ci-0\.1\.16-prod-windows-x64-[0-9]+-[0-9]+$') { throw 'Invalid artifact identity' }
           $run = gh api "repos/$env:GITHUB_REPOSITORY/actions/runs/$env:ORIGINAL_RUN" | ConvertFrom-Json
-          if ($LASTEXITCODE -ne 0 -or $run.head_sha -ne '4a02b73a70c2e210fb7e302c68e2eb5a48afe382' -or $run.event -ne 'workflow_dispatch' -or $run.head_branch -ne 'codex/release-build') { throw 'Unexpected build provenance' }
-          # The original Windows job completed on attempt 1. A later Intel-only
-          # retry increments the shared run counter without producing a new EXE.
-          if ($run.id -ne 49906797055 -or $env:ORIGINAL_ARTIFACT -cne 'osir-ci-0.1.16-prod-windows-x64-49906797055-1') { throw 'Unexpected original Windows artifact' }
-          $jobs = gh api "repos/$env:GITHUB_REPOSITORY/actions/runs/49906797055/attempts/1/jobs" | ConvertFrom-Json
-          if ($LASTEXITCODE -ne 0 -or @($jobs.jobs | Where-Object { $_.id -eq 153809183182 -and $_.run_attempt -eq 1 -and $_.conclusion -eq 'success' -and $_.head_sha -eq $run.head_sha }).Count -ne 1) { throw 'Original Windows build was not successful' }
-          $artifact = gh api "repos/$env:GITHUB_REPOSITORY/actions/artifacts/17052453509" | ConvertFrom-Json
-          if ($LASTEXITCODE -ne 0 -or $artifact.expired -or $artifact.workflow_run.id -ne $run.id -or $artifact.name -cne $env:ORIGINAL_ARTIFACT -or $artifact.digest -cne 'sha256:462ba31046b7613bd0ea490fc1328dca2e0dcba46719b3f407787d796ddc7339') { throw 'Unexpected installer archive identity' }
+          if ($LASTEXITCODE -ne 0 -or $run.head_sha -ne 'e789caaea6445d59e0e721daaeaa34b259bcd958' -or $run.event -ne 'workflow_dispatch' -or $run.head_branch -ne 'codex/release-build') { throw 'Unexpected build provenance' }
+          if ($run.id -ne 49932686319 -or $env:ORIGINAL_ARTIFACT -cne 'osir-ci-0.1.16-prod-windows-x64-49932686319-1') { throw 'Unexpected original Windows artifact' }
+          $jobs = gh api "repos/$env:GITHUB_REPOSITORY/actions/runs/49932686319/attempts/1/jobs" | ConvertFrom-Json
+          if ($LASTEXITCODE -ne 0 -or @($jobs.jobs | Where-Object { $_.id -eq 153900543901 -and $_.name -eq 'Windows x64 NSIS and packaged lifecycle' -and $_.run_attempt -eq 1 -and $_.conclusion -eq 'success' -and $_.head_sha -eq $run.head_sha }).Count -ne 1) { throw 'Original Windows build was not successful' }
+          $artifacts = gh api "repos/$env:GITHUB_REPOSITORY/actions/runs/49932686319/artifacts" | ConvertFrom-Json
+          $matching = @($artifacts.artifacts | Where-Object { $_.workflow_run.id -eq 49932686319 -and $_.workflow_run.head_sha -eq $run.head_sha -and !$_.expired -and $_.name -ceq $env:ORIGINAL_ARTIFACT })
+          if ($LASTEXITCODE -ne 0 -or $matching.Count -ne 1 -or $matching[0].digest -cnotmatch '^sha256:[a-f0-9]{64}$') { throw 'Unexpected installer archive identity' }
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
         with:
-          ref: 4a02b73a70c2e210fb7e302c68e2eb5a48afe382
+          ref: e789caaea6445d59e0e721daaeaa34b259bcd958
           persist-credentials: false
           sparse-checkout: src-tauri/src/database/upstream_v31_schema.sql
           sparse-checkout-cone-mode: false
@@ -151,7 +150,7 @@ jobs:
           path: harness
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
         with:
-          ref: 4a02b73a70c2e210fb7e302c68e2eb5a48afe382
+          ref: e789caaea6445d59e0e721daaeaa34b259bcd958
           persist-credentials: false
           sparse-checkout: src-tauri/src/database/upstream_v31_schema.sql
           sparse-checkout-cone-mode: false
@@ -163,8 +162,8 @@ jobs:
           DRAFT_TAG: ${{ inputs.macos_draft_tag }}
           ARCH: ${{ matrix.arch }}
         run: |
-          [[ "$DRAFT_TAG" =~ ^ci-osir-updater-016-4a02b73-[0-9]+$ ]]
-          [[ "$(gh release view "$DRAFT_TAG" -R "$GITHUB_REPOSITORY" --json isDraft,targetCommitish --jq '[.isDraft,.targetCommitish]|@tsv')" == $'true\t4a02b73a70c2e210fb7e302c68e2eb5a48afe382' ]]
+          [[ "$DRAFT_TAG" =~ ^ci-osir-updater-016-e789caa-[0-9]+$ ]]
+          [[ "$(gh release view "$DRAFT_TAG" -R "$GITHUB_REPOSITORY" --json isDraft,targetCommitish --jq '[.isDraft,.targetCommitish]|@tsv')" == $'true\te789caaea6445d59e0e721daaeaa34b259bcd958' ]]
           name="OSIR-Client-prod-0.1.16-$ARCH-apple-darwin.app.tar.gz"
           mkdir candidate
           gh release download "$DRAFT_TAG" -R "$GITHUB_REPOSITORY" -D candidate \

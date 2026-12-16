@@ -34,8 +34,8 @@ if (-not $BaselinePreflight) {
     $manifest = Get-Content -LiteralPath $manifestPath -Raw | ConvertFrom-Json
     if ($manifest.version -ne '0.1.16' -or $manifest.channel -ne 'prod' -or
         $manifest.target -ne 'x86_64-pc-windows-msvc' -or
-        $manifest.sourceProvenance.sourceSha256 -ne '78e6298dbb7fcddab44300025e430d513ff4f1dc32a6c0a99fd9efd7301ef95b' -or
-        $manifest.sourceProvenance.git.head -ne '4a02b73a70c2e210fb7e302c68e2eb5a48afe382' -or
+        $manifest.sourceProvenance.sourceSha256 -ne 'e17fd490a2127258a0a3f744003f1c166fa86c39b8453958825a1808620cf617' -or
+        $manifest.sourceProvenance.git.head -ne 'e789caaea6445d59e0e721daaeaa34b259bcd958' -or
         $manifest.sourceProvenance.verifiedAtEnd -ne $true -or
         $manifest.installerArtifact.sha256 -ne $env:INSTALLER_SHA256 -or
         $manifest.mainExecutableArtifact.sha256 -ne $env:EXECUTABLE_SHA256 -or

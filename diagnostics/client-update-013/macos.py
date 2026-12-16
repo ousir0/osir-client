@@ -77,8 +77,8 @@ else:
     manifest = json.loads((files / f"manifest-{arch}.json").read_text())
     assert (manifest["version"], manifest["channel"], manifest["target"]) == ("0.1.16", "prod", target)
     provenance = manifest["sourceProvenance"]
-    assert provenance["git"]["head"] == "4a02b73a70c2e210fb7e302c68e2eb5a48afe382"
-    assert provenance["sourceSha256"] == "78e6298dbb7fcddab44300025e430d513ff4f1dc32a6c0a99fd9efd7301ef95b"
+    assert provenance["git"]["head"] == "e789caaea6445d59e0e721daaeaa34b259bcd958"
+    assert provenance["sourceSha256"] == "e17fd490a2127258a0a3f744003f1c166fa86c39b8453958825a1808620cf617"
     assert provenance["verifiedAtEnd"] is True
     expected_archive = manifest["updaterArtifact"]
     assert expected_archive["name"] == f"OSIR-Client-prod-0.1.16-{target}.app.tar.gz"
