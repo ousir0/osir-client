@@ -168,6 +168,8 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw 'Windows installed-tool identity tests failed' }
           cargo test --release --locked --target x86_64-pc-windows-msvc --manifest-path src-tauri/Cargo.toml --lib services::osir::windows_codex_package::tests -- --test-threads=1
           if ($LASTEXITCODE -ne 0) { throw 'Windows Codex package identity tests failed' }
+          cargo test --release --locked --target x86_64-pc-windows-msvc --manifest-path src-tauri/Cargo.toml --lib services::osir::windows_codex_download::tests -- --test-threads=1
+          if ($LASTEXITCODE -ne 0) { throw 'Windows Codex download and cancellation tests failed' }
 
       - name: Verify provider switching, credential recovery and update ownership
         run: |
@@ -335,7 +337,7 @@ jobs:
     needs: windows-backup-preflight
     if: inputs.include_mac_intel && !inputs.backup_preflight_only
     runs-on: macos-15-intel
-    timeout-minutes: 120
+    timeout-minutes: 210
     defaults:
       run:
         shell: bash
@@ -407,7 +409,7 @@ jobs:
         run: node scripts/osir-build-macos-ci.mjs "$OSIR_CHANNEL" --check
 
       - name: Build embedded Intel application without signing credentials
-        timeout-minutes: 90
+        timeout-minutes: 180
         run: node scripts/osir-build-macos-ci.mjs "$OSIR_CHANNEL"
 
       - name: Validate Intel artifacts and source provenance

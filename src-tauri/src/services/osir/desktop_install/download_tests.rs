@@ -28,9 +28,14 @@ async fn single_stream(response: Response, directory: &TempDir, expected: u64) -
     let cancel = Cancellation::default();
     let budget = RequestBudget::default();
     let mut response = Some(response);
-    stream_artifact(directory, expected, &cancel, &budget, |_| {
-        std::future::ready(response.take().ok_or(DownloadError::Transport))
-    })
+    stream_artifact(
+        directory,
+        expected,
+        &cancel,
+        &budget,
+        |_, _| {},
+        |_| std::future::ready(response.take().ok_or(DownloadError::Transport)),
+    )
     .await
 }
 
@@ -81,13 +86,20 @@ async fn scripted_stream(
     let budget = RequestBudget::default();
     let result = tokio::time::timeout(
         Duration::from_secs(10),
-        stream_artifact(&directory, expected, cancel, &budget, |offset| {
-            let mut request = http.get(&url).header(header::ACCEPT_ENCODING, "identity");
-            if offset > 0 {
-                request = request.header(header::RANGE, format!("bytes={offset}-"));
-            }
-            async move { request.send().await.map_err(artifact_request_error) }
-        }),
+        stream_artifact(
+            &directory,
+            expected,
+            cancel,
+            &budget,
+            |_, _| {},
+            |offset| {
+                let mut request = http.get(&url).header(header::ACCEPT_ENCODING, "identity");
+                if offset > 0 {
+                    request = request.header(header::RANGE, format!("bytes={offset}-"));
+                }
+                async move { request.send().await.map_err(artifact_request_error) }
+            },
+        ),
     )
     .await
     .expect("scripted artifact download must terminate");
@@ -495,11 +507,18 @@ async fn cancellation_during_retry_delay_prevents_another_request() {
     let count = AtomicUsize::new(0);
     let (started, observed) = tokio::sync::oneshot::channel();
     let mut started = Some(started);
-    let download = stream_artifact(&directory, 10, &cancel, &budget, |_| {
-        count.fetch_add(1, Ordering::SeqCst);
-        started.take().unwrap().send(()).unwrap();
-        std::future::ready(Err(DownloadError::Transport))
-    });
+    let download = stream_artifact(
+        &directory,
+        10,
+        &cancel,
+        &budget,
+        |_, _| {},
+        |_| {
+            count.fetch_add(1, Ordering::SeqCst);
+            started.take().unwrap().send(()).unwrap();
+            std::future::ready(Err(DownloadError::Transport))
+        },
+    );
     let cancellation = async {
         observed.await.unwrap();
         // The response is ready; yield lets stream_artifact enter its pending
@@ -519,10 +538,17 @@ async fn already_cancelled_stream_never_requests_or_creates_an_artifact() {
     let cancel = Cancellation::default();
     cancel.cancel();
     let count = AtomicUsize::new(0);
-    let result = stream_artifact(&directory, 10, &cancel, &RequestBudget::default(), |_| {
-        count.fetch_add(1, Ordering::SeqCst);
-        std::future::pending::<Result<Response>>()
-    })
+    let result = stream_artifact(
+        &directory,
+        10,
+        &cancel,
+        &RequestBudget::default(),
+        |_, _| {},
+        |_| {
+            count.fetch_add(1, Ordering::SeqCst);
+            std::future::pending::<Result<Response>>()
+        },
+    )
     .await;
     assert!(matches!(result, Err(DownloadError::Cancelled)));
     assert_eq!(count.load(Ordering::SeqCst), 0);
@@ -659,4 +685,24 @@ async fn automatic_cache_keeps_resolved_source_and_recompares_selected_target() 
         .unwrap();
     assert_eq!(current.source(), Source::Official);
     assert!(!current.metadata().update_available);
+}
+
+#[tokio::test]
+async fn download_reports_only_bytes_written_and_the_verified_plan_size() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut progress = Vec::new();
+    let mut response =
+        Some(fixture(raw_response("200 OK", &[("Content-Length", "4")], b"test")).await);
+    let file = stream_artifact(
+        &dir,
+        4,
+        &Cancellation::default(),
+        &RequestBudget::default(),
+        |received, total| progress.push((received, total)),
+        |_| std::future::ready(response.take().ok_or(DownloadError::Transport)),
+    )
+    .await
+    .unwrap();
+    assert_eq!(progress, vec![(0, 4), (4, 4)]);
+    assert_eq!(file.metadata().unwrap().len(), 4);
 }

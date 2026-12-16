@@ -23,9 +23,13 @@ pub mod managed;
 pub mod models;
 pub mod sync;
 pub mod usage;
+#[cfg(any(windows, test))]
+pub(crate) mod windows_codex_download;
 pub mod windows_codex_package;
 #[cfg(windows)]
 pub(crate) mod windows_durable;
+#[cfg(any(windows, test))]
+pub(crate) mod windows_msix;
 
 pub mod session;
 

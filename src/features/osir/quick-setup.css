@@ -573,3 +573,24 @@
     flex-wrap: wrap;
   }
 }
+
+.osir-setup
+  .osir-managed-desktop[data-guided-progress]
+  > :is(
+    .osir-desktop-overview,
+    .osir-desktop-target,
+    .osir-desktop-advanced,
+    .osir-desktop-actions
+  ),
+.osir-setup .setup-bottom:has(.setup-install-task) > button {
+  display: none;
+}
+.osir-setup .setup-bottom:has(.setup-install-task) {
+  justify-content: flex-end;
+}
+.osir-setup .setup-install-task .osir-desktop-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin: 0;
+}

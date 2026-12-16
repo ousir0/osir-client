@@ -1,7 +1,14 @@
-//! Unwired transaction state machine with separate filesystem and signature modules.
-//! No IPC or production installation coordinator is registered.
+//! Native desktop installation, verification and recovery.
 use serde::{Deserialize, Serialize};
 use std::path::{Component, Path, PathBuf};
+
+/// Byte counts for the active transfer only. A complete transfer still has to
+/// pass package verification and the native installation checks.
+#[derive(Debug, Clone, Copy, Serialize, PartialEq, Eq)]
+pub struct DownloadProgress {
+    pub received: u64,
+    pub total: u64,
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]

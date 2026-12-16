@@ -128,24 +128,24 @@ pub async fn osir_codex_install_start(
         if target_path.is_some() && expected_source.is_none() {
             return Err("版本或安装状态已改变，请重新检查".into());
         }
-        return json(
-            state
-                .manager()?
-                .for_target(target_path.as_deref())
-                .map_err(safe)?
-                .install_expected(
-                    source.into(),
-                    expected_build,
-                    expected_source.map(|source| (expected_installed_build, source.into())),
-                )
-                .await
-                .map_err(safe)?,
-        );
+        let result = state
+            .manager()?
+            .for_target(target_path.as_deref())
+            .map_err(safe)?
+            .install_expected(
+                source.into(),
+                expected_build,
+                expected_source.map(|source| (expected_installed_build, source.into())),
+            )
+            .await
+            .map_err(safe);
+        super::osir_tools::invalidate_inventory().await;
+        return json(result?);
     }
     #[cfg(not(target_os = "macos"))]
     #[cfg(target_os = "windows")]
     {
-        return state
+        let result = state
             .windows
             .install(
                 &app,
@@ -156,6 +156,8 @@ pub async fn osir_codex_install_start(
                 expected_source,
             )
             .await;
+        super::osir_tools::invalidate_inventory().await;
+        return result;
     }
     #[cfg(not(any(target_os = "macos", target_os = "windows")))]
     {
@@ -200,8 +202,7 @@ pub fn osir_codex_install_cancel(
     #[cfg(not(target_os = "macos"))]
     #[cfg(target_os = "windows")]
     {
-        let _ = operation_id;
-        return Ok(state.windows.cancel());
+        return Ok(state.windows.cancel(&operation_id));
     }
     #[cfg(not(any(target_os = "macos", target_os = "windows")))]
     {
@@ -219,15 +220,15 @@ pub async fn osir_codex_install_restore(
     {
         let point: RestorePoint =
             serde_json::from_value(expected).map_err(|_| "恢复点参数无效".to_string())?;
-        return json(
-            state
-                .manager()?
-                .for_target(target_path.as_deref())
-                .map_err(safe)?
-                .restore(point)
-                .await
-                .map_err(safe)?,
-        );
+        let result = state
+            .manager()?
+            .for_target(target_path.as_deref())
+            .map_err(safe)?
+            .restore(point)
+            .await
+            .map_err(safe);
+        super::osir_tools::invalidate_inventory().await;
+        return json(result?);
     }
     #[cfg(not(target_os = "macos"))]
     {
@@ -245,15 +246,15 @@ pub async fn osir_codex_install_recover(
 ) -> Result<Value, String> {
     #[cfg(target_os = "macos")]
     {
-        return json(
-            state
-                .manager()?
-                .for_target(target_path.as_deref())
-                .map_err(safe)?
-                .recover()
-                .await
-                .map_err(safe)?,
-        );
+        let result = state
+            .manager()?
+            .for_target(target_path.as_deref())
+            .map_err(safe)?
+            .recover()
+            .await
+            .map_err(safe);
+        super::osir_tools::invalidate_inventory().await;
+        return json(result?);
     }
     #[cfg(not(target_os = "macos"))]
     #[cfg(target_os = "windows")]

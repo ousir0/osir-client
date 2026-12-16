@@ -3,23 +3,21 @@
 //! signature are verified before Windows package deployment is invoked.
 use super::super::osir_tools::{windows, windows_support as support};
 use super::InstallSource;
+use crate::services::osir::windows_codex_download::{self as transfer, Operation, Operations};
 use crate::services::osir::windows_codex_package as package;
-use futures::StreamExt;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::sync::Mutex;
 use std::time::Duration;
-use tokio::io::AsyncWriteExt;
 
 const GITHUB_RELEASES_API: &str =
     "https://api.github.com/repos/Wangnov/codex-app-mirror/releases?per_page=100";
 const MAX_API_BYTES: usize = 8 * 1024 * 1024;
-const MAX_PACKAGE_BYTES: u64 = 2 * 1024 * 1024 * 1024;
 
 #[derive(Default)]
 pub(super) struct Installer {
     checked: Mutex<Option<Plan>>,
-    progress: Mutex<Option<Progress>>,
+    operations: Operations,
 }
 
 #[derive(Clone)]
@@ -31,23 +29,13 @@ struct Plan {
     actual_source: package::Source,
 }
 
-#[derive(Clone)]
-struct Progress {
-    operation_id: String,
-    phase: String,
-}
-
 impl Installer {
     pub fn status(&self) -> Value {
-        let progress = self.progress.lock().ok().and_then(|state| state.clone());
-        json!({
-            "operationId": progress.as_ref().map(|item| item.operation_id.clone()),
-            "phase": progress.map(|item| item.phase),
-        })
+        self.operations.status()
     }
 
-    pub fn cancel(&self) -> Value {
-        json!(false)
+    pub fn cancel(&self, operation_id: &str) -> Value {
+        json!(self.operations.cancel(operation_id))
     }
 
     pub async fn check(
@@ -131,20 +119,14 @@ impl Installer {
         if crate::distribution::is_isolated() {
             return Err("隔离开发环境不能安装本机 Windows 应用，请在正式版中操作".into());
         }
-        let operation_id = uuid::Uuid::new_v4().to_string();
-        self.set_progress(&operation_id, "checking");
-        let result = self
-            .install_checked(
-                source,
-                expected_build,
-                target,
-                expected_installed,
-                expected_source,
-                &operation_id,
-            )
-            .await;
-        self.clear_progress(&operation_id);
-        result
+        let operation = self.operations.start()?;
+        tokio::select! {
+            biased;
+            _ = operation.cancelled() => Err("操作已取消".into()),
+            result = self.install_checked(
+                source,expected_build,target,expected_installed,expected_source,&operation,
+            ) => result,
+        }
     }
 
     async fn install_checked(
@@ -154,7 +136,7 @@ impl Installer {
         target: Option<String>,
         expected_installed: Option<u64>,
         expected_source: Option<InstallSource>,
-        operation_id: &str,
+        operation: &Operation<'_>,
     ) -> Result<Value, String> {
         let _guard = windows::guard()?;
         let requested_source = source_name(source);
@@ -179,23 +161,14 @@ impl Installer {
             return Err("请先退出 Codex，再执行安装或更新".into());
         }
 
-        let (package_file, downloaded_sha256) =
-            download_package(&plan.release, operation_id, |phase| {
-                self.set_progress(operation_id, phase)
-            })
-            .await?;
+        let client = http_client(transfer::transfer_timeout(plan.release.size))?;
+        let package_file = transfer::download(&client, &plan.release, operation).await?;
         let expected_architecture = match machine_architecture()? {
             "x86_64" => "x64",
             "aarch64" => "arm64",
             _ => return Err("此 Windows 架构尚未接入 Codex 安装".into()),
         };
 
-        self.set_progress(operation_id, "verifying_artifact");
-        if let Some(expected) = plan.release.sha256.as_deref() {
-            if downloaded_sha256 != expected {
-                return Err("Windows 安装包 SHA-256 校验失败，未安装".into());
-            }
-        }
         if let (Some(checksum_url), Some(checksum_digest), Some(package_digest)) = (
             plan.release.checksum_url.as_deref(),
             plan.release.checksum_sha256.as_deref(),
@@ -220,10 +193,10 @@ impl Installer {
         .await
         .map_err(|_| "Windows 安装包身份检查未完成")??;
 
-        self.set_progress(operation_id, "verifying_application");
+        operation.phase("verifying_application")?;
         verify_authenticode(package_file.path()).await?;
 
-        self.set_progress(operation_id, "applying");
+        operation.phase("applying")?;
         install_msix(package_file.path(), &plan.release.package_version).await?;
         let entries = support::discover("codex").await?;
         if entries.len() != 1 || entries[0].version != plan.release.package_version {
@@ -236,26 +209,6 @@ impl Installer {
             "installed":true,
             "message":"Windows 已确认 Codex 安装完成"
         }))
-    }
-
-    fn set_progress(&self, operation_id: &str, phase: &str) {
-        if let Ok(mut progress) = self.progress.lock() {
-            *progress = Some(Progress {
-                operation_id: operation_id.to_string(),
-                phase: phase.to_string(),
-            });
-        }
-    }
-
-    fn clear_progress(&self, operation_id: &str) {
-        if let Ok(mut progress) = self.progress.lock() {
-            if progress
-                .as_ref()
-                .is_some_and(|current| current.operation_id == operation_id)
-            {
-                *progress = None;
-            }
-        }
     }
 }
 
@@ -377,75 +330,6 @@ async fn official_release(architecture: &str) -> Result<package::PackageRelease,
     package::official_release(&version, size, url, architecture)
 }
 
-async fn download_package(
-    release: &package::PackageRelease,
-    operation_id: &str,
-    mut set_phase: impl FnMut(&str),
-) -> Result<(tempfile::NamedTempFile, String), String> {
-    set_phase("downloading");
-    let response = http_client(Duration::from_secs(
-        (release.size.div_ceil(256 * 1024) + 180).clamp(1800, 7200),
-    ))?
-    .get(&release.url)
-    .send()
-    .await
-    .map_err(|_| "Windows 安装包下载失败，请重试".to_string())?;
-    if !response.status().is_success() {
-        return Err("Windows 安装包暂不可下载，请重试或切换下载源".into());
-    }
-    let content_length = response.content_length().unwrap_or(release.size);
-    if content_length != release.size || content_length == 0 || content_length > MAX_PACKAGE_BYTES {
-        return Err("Windows 安装包大小与版本信息不符，已取消安装".into());
-    }
-    let temporary = tempfile::Builder::new()
-        .prefix("osir-codex-")
-        .suffix(".msix")
-        .tempfile()
-        .map_err(|_| "无法准备 Windows 安装包缓存".to_string())?;
-    let standard_file = temporary
-        .reopen()
-        .map_err(|_| "无法写入 Windows 安装包缓存".to_string())?;
-    let mut file = tokio::fs::File::from_std(standard_file);
-    let mut stream = response.bytes_stream();
-    let mut downloaded = 0u64;
-    let mut hasher = Sha256::new();
-    while let Some(chunk) = stream.next().await {
-        let chunk = chunk.map_err(|_| "Windows 安装包下载中断，请重试".to_string())?;
-        downloaded = downloaded
-            .checked_add(chunk.len() as u64)
-            .filter(|size| *size <= release.size && *size <= MAX_PACKAGE_BYTES)
-            .ok_or("Windows 安装包大小超出版本信息")?;
-        hasher.update(&chunk);
-        file.write_all(&chunk)
-            .await
-            .map_err(|_| "无法保存 Windows 安装包".to_string())?;
-    }
-    file.flush()
-        .await
-        .map_err(|_| "无法完成 Windows 安装包缓存".to_string())?;
-    file.sync_all()
-        .await
-        .map_err(|_| "无法完成 Windows 安装包缓存".to_string())?;
-    if downloaded != release.size {
-        return Err("Windows 安装包下载不完整，请重试".into());
-    }
-    let actual = format!("{:x}", hasher.finalize());
-    if release
-        .sha256
-        .as_deref()
-        .is_some_and(|expected| expected != actual)
-    {
-        return Err("Windows 安装包 SHA-256 校验失败，未安装".into());
-    }
-    log::info!(
-        "Codex Windows package downloaded operation_id={} bytes={} sha256={}",
-        operation_id,
-        downloaded,
-        &actual[..12]
-    );
-    Ok((temporary, actual))
-}
-
 async fn verify_authenticode(path: &std::path::Path) -> Result<(), String> {
     let path = support::ps_literal(&path.to_string_lossy());
     let script = format!(
@@ -456,7 +340,9 @@ $sig = Get-AuthenticodeSignature -LiteralPath {path}
 @{{ status = [string]$sig.Status; subject = if ($sig.SignerCertificate) {{ [string]$sig.SignerCertificate.Subject }} else {{ '' }}; issuer = if ($sig.SignerCertificate) {{ [string]$sig.SignerCertificate.Issuer }} else {{ '' }} }} | ConvertTo-Json -Compress
 "#
     );
-    let report = support::powershell(&script, Duration::from_secs(30)).await?;
+    let report = support::powershell(&script, Duration::from_secs(120))
+        .await
+        .map_err(|_| "Windows 未能验证 Codex 安装包签名，请检查网络和系统时间后重试")?;
     let status = report
         .get("status")
         .and_then(Value::as_str)
@@ -532,6 +418,10 @@ async fn fetch_text(url: &str, max_bytes: usize) -> Result<String, String> {
 fn http_client(timeout: Duration) -> Result<reqwest::Client, String> {
     let mut builder = reqwest::Client::builder()
         .https_only(true)
+        .no_gzip()
+        .no_brotli()
+        .no_deflate()
+        .no_zstd()
         .connect_timeout(Duration::from_secs(10))
         .read_timeout(Duration::from_secs(90))
         .redirect(reqwest::redirect::Policy::custom(|attempt| {

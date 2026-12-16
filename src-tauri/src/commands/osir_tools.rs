@@ -125,6 +125,11 @@ impl InventoryCache {
 
 static INVENTORY_CACHE: InventoryCache = InventoryCache::new();
 
+/// Never return a pre-installation snapshot when the wizard checks its next step.
+pub(super) async fn invalidate_inventory() {
+    INVENTORY_CACHE.invalidate().await;
+}
+
 /// Stable renderer contract; optional values serialize as null, not omissions.
 /// `installed` is installation evidence, independent of version probe success.
 /// CLI paths stay null: the existing executor owns shell/default resolution and

@@ -14,6 +14,9 @@ mod windows;
 #[path = "../../../src-tauri/src/services/osir/windows_durable.rs"]
 mod windows_durable;
 #[cfg(test)]
+#[path = "../../../src-tauri/src/services/osir/windows_msix.rs"]
+mod windows_msix;
+#[cfg(test)]
 mod tests {
     use super::*;
     use std::{fs, path::PathBuf};

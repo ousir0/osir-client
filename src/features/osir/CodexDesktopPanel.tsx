@@ -70,7 +70,27 @@ type OperationNotice = string | { message: string; handedOff: true };
 type InstallerStatus = {
   operationId: string | null;
   phase: string | null;
+  download?: { received: number; total: number } | null;
 };
+function downloadProgress(report: InstallerStatus["download"]) {
+  if (!report) return null;
+  const { received, total } = report;
+  if (
+    !Number.isSafeInteger(received) ||
+    !Number.isSafeInteger(total) ||
+    received < 0 ||
+    total <= 0 ||
+    received > total
+  )
+    return null;
+  const megabytes = (count: number) => (count / 1_000_000).toFixed(1);
+  return {
+    received,
+    total,
+    percent: Math.floor((received / total) * 100),
+    size: megabytes(received) + " / " + megabytes(total) + " MB",
+  };
+}
 type PhaseHistory = { operationId: string; phases: string[]; ended: boolean };
 type InstallOutcome = "completed" | "failed" | "cancelled" | null;
 type DesktopOperationResult = {
@@ -98,8 +118,8 @@ const installStepForPhase = (phase: string | null): number => {
 };
 
 // These are live coordinator phases, not the install journal's terminal steps.
-// Status has neither percentages nor a final outcome; skipped polls prove nothing
-// about intermediate phases, and a released operation may have failed.
+// Byte progress belongs only to the download. A released operation alone
+// cannot confirm installation or any stages skipped between polls.
 const installerPhases: Record<string, { label: string; description: string }> =
   {
     checking: {
@@ -124,7 +144,7 @@ const installerPhases: Record<string, { label: string; description: string }> =
     },
     applying: {
       label: "应用更改",
-      description: "正在应用更改并保存恢复记录，此阶段不能取消…",
+      description: "正在安装 Codex，请保持客户端打开…",
     },
     local_inspection: {
       label: "检查本地安装",
@@ -401,6 +421,10 @@ export function CodexDesktopPanel({
   }, [systemInstall, source, setSource]);
   const currentPhase =
     !statusUnavailable && status?.operationId ? status.phase : null;
+  const transfer =
+    currentPhase === "downloading" && !installOutcome
+      ? downloadProgress(status?.download)
+      : null;
   const canCancel = !!currentPhase && cancellablePhases.has(currentPhase);
   const showInstallSteps =
     operationKind === "install" ||
@@ -644,7 +668,33 @@ export function CodexDesktopPanel({
     release,
     releaseQuery.isFetching,
   ]);
-  const installButton = release && (
+  const guidedProgress = !!onInstalled && active && showInstallSteps;
+  const progressActions = (
+    <div className="osir-desktop-actions">
+      {statusUnavailable && (
+        <button
+          type="button"
+          onClick={() => setStatusRetry((value) => value + 1)}
+        >
+          重试读取进度
+        </button>
+      )}
+      {active && (
+        <button
+          type="button"
+          disabled={!canCancel || cancelRequested === status?.operationId}
+          onClick={() => void cancelOperation()}
+        >
+          {cancelRequested === status?.operationId && cancelRequested
+            ? "正在取消…"
+            : currentPhase === "downloading"
+              ? "取消下载"
+              : "取消操作"}
+        </button>
+      )}
+    </div>
+  );
+  const installButton = !guidedProgress && release && (
     <button
       type="button"
       className="primary"
@@ -675,6 +725,7 @@ export function CodexDesktopPanel({
   return (
     <section
       className="osir-desktop-panel osir-managed-desktop"
+      data-guided-progress={guidedProgress || undefined}
       aria-label="Codex Desktop 安装状态"
     >
       {!onInstalled && (
@@ -788,7 +839,7 @@ export function CodexDesktopPanel({
                 {windowsPackageInstall && release.githubMirror
                   ? "GitHub 镜像"
                   : CODEX_INSTALL_SOURCES[release.actualSource ?? source]}{" "}
-                · 约 {Math.ceil(release.release.fullSize / 1024 / 1024)} MB
+                · 约 {Math.ceil(release.release.fullSize / 1_000_000)} MB
               </span>
               {!canInstall && !active && (
                 <p className="osir-desktop-note">
@@ -831,7 +882,7 @@ export function CodexDesktopPanel({
               />
             )}
           </div>
-          {local.isPending && (
+          {!guidedProgress && local.isPending && (
             <p role="status" className="osir-desktop-note">
               正在读取本地安装状态…
             </p>
@@ -862,9 +913,24 @@ export function CodexDesktopPanel({
           )}
           {showProgress && (
             <section className="osir-desktop-operation" aria-label="安装阶段">
-              <p role="status" className="osir-desktop-note">
-                {phaseMessage}
-              </p>
+              {transfer ? (
+                <div className="osir-codex-transfer">
+                  <div>
+                    <strong>正在下载 {transfer.percent}%</strong>
+                    <span>{transfer.size}</span>
+                  </div>
+                  <progress
+                    aria-label="Codex 下载进度"
+                    value={transfer.received}
+                    max={transfer.total}
+                    aria-valuetext={transfer.percent + "%，" + transfer.size}
+                  />
+                </div>
+              ) : (
+                <p role="status" className="osir-desktop-note">
+                  {phaseMessage}
+                </p>
+              )}
               {showInstallSteps ? (
                 <ol
                   className="osir-installer-phases osir-installer-steps"
@@ -919,31 +985,12 @@ export function CodexDesktopPanel({
                   </ol>
                 )
               )}
-              <div className="osir-desktop-actions">
-                {statusUnavailable && (
-                  <button
-                    type="button"
-                    onClick={() => setStatusRetry((value) => value + 1)}
-                  >
-                    重试读取进度
-                  </button>
-                )}
-                {active && (
-                  <button
-                    type="button"
-                    disabled={
-                      !canCancel || cancelRequested === status?.operationId
-                    }
-                    onClick={() => void cancelOperation()}
-                  >
-                    {cancelRequested === status?.operationId && cancelRequested
-                      ? "正在取消…"
-                      : currentPhase === "downloading"
-                        ? "取消下载"
-                        : "取消操作"}
-                  </button>
-                )}
-              </div>
+              {guidedProgress && setupFooter
+                ? createPortal(
+                    <div className="setup-install-task">{progressActions}</div>,
+                    setupFooter,
+                  )
+                : progressActions}
               {active && !canCancel && (
                 <p className="osir-desktop-note">
                   {currentPhase === "applying"
@@ -1132,8 +1179,8 @@ export function CodexDesktopPanel({
               systemInstall
                 ? "安装和更新由 Microsoft Store 完成，完成后请返回重新检测。"
                 : windowsPackageInstall
-                  ? `将从${installConfirmation?.githubMirror ? "GitHub 镜像" : installConfirmation?.actualSource === "osir_mirror" ? "OSIR 下载源" : "官方源"}下载并验证约 ${Math.ceil((release?.release.fullSize ?? 0) / 1024 / 1024)} MB 的安装包，再由 Windows 为当前用户安装或更新 Codex。请先退出 Codex。${failed && message ? "\n" + message : ""}`
-                  : `将从${installConfirmation ? CODEX_INSTALL_SOURCES[installConfirmation.actualSource] : ""}下载 ${installConfirmation?.version ?? ""}（构建 ${installConfirmation?.build ?? ""}），安装至 ${installConfirmation?.targetPath ?? ""}。请先退出此 Codex；更新前会备份现有版本，并保留会话与配置。${failed && message ? "\n" + message : ""}`
+                  ? `将从${installConfirmation?.githubMirror ? "GitHub 镜像" : installConfirmation?.actualSource === "osir_mirror" ? "OSIR 下载源" : "官方源"}下载并验证约 ${Math.ceil((release?.release.fullSize ?? 0) / 1_000_000)} MB 的安装包，再由 Windows 为当前用户安装或更新 Codex。请先退出 Codex。${failed && message ? "\n" + message : ""}`
+                  : `将从${installConfirmation ? CODEX_INSTALL_SOURCES[installConfirmation.actualSource] : ""}下载 ${installConfirmation?.version ?? ""}（构建 ${installConfirmation?.build ?? ""}），安装至 ${installConfirmation?.targetPath ?? ""}。请先保存工作并退出 Codex。更新前会备份现有版本，保留会话与配置。${failed && message ? "\n" + message : ""}`
             }
             confirmText={systemInstall ? "打开商店" : "确认安装"}
             cancelText="取消"

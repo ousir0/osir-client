@@ -380,7 +380,7 @@ pub async fn run_tool_lifecycle_action(
         if requested.len() != 1 || requested[0] != plan.tool {
             return Err("The uninstall plan does not match the selected tool.".into());
         }
-        return TOOL_LIFECYCLE
+        let result = TOOL_LIFECYCLE
             .run(requested, move |tools| {
                 for tool in tools {
                     let pref = wsl_shell_by_tool
@@ -391,6 +391,8 @@ pub async fn run_tool_lifecycle_action(
                 Ok(())
             })
             .await;
+        super::osir_tools::invalidate_inventory().await;
+        return result;
     }
     let action = ToolLifecycleAction::from_str(&action)?;
     #[cfg(any(target_os="windows",target_os="macos"))]
@@ -422,7 +424,7 @@ pub async fn run_tool_lifecycle_action(
     };
 
     // 排队结束后再探测安装目标，与执行一起持锁，避免读到另一升级的中间状态。
-    TOOL_LIFECYCLE
+    let result = TOOL_LIFECYCLE
         .run(requested, move |tools| {
             // Preserve the existing per-installation source anchoring. Execute
             // one tool at a time so status/error metadata identifies its action.
@@ -472,7 +474,9 @@ pub async fn run_tool_lifecycle_action(
             }
             Ok(())
         })
-        .await
+        .await;
+    super::osir_tools::invalidate_inventory().await;
+    result
 }
 
 /// 静默执行工具安装/更新脚本：直接捕获子进程输出并阻塞到命令真正结束，

@@ -56,6 +56,8 @@ impl From<DownloadError> for InstallError {
 pub struct OperationStatus {
     pub operation_id: Option<String>,
     pub phase: Option<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub download: Option<super::DownloadProgress>,
 }
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -108,6 +110,7 @@ struct Active {
     token: Cancellation,
     committing: bool,
     phase: &'static str,
+    download: Option<super::DownloadProgress>,
 }
 struct Inner {
     base_root: PathBuf,
@@ -154,6 +157,17 @@ impl Lease {
         if let Ok(mut active) = self.inner.active.lock() {
             if let Some(a) = active.as_mut().filter(|a| a.id == self.id) {
                 a.phase = phase;
+                a.download = None;
+            }
+        }
+    }
+    fn downloaded(&self, received: u64, total: u64) {
+        if let Ok(mut active) = self.inner.active.lock() {
+            if let Some(a) = active
+                .as_mut()
+                .filter(|a| a.id == self.id && a.phase == "downloading")
+            {
+                a.download = Some(super::DownloadProgress { received, total });
             }
         }
     }
@@ -170,6 +184,7 @@ impl Lease {
         a.token.check()?;
         a.committing = true;
         a.phase = "applying";
+        a.download = None;
         Ok(())
     }
 }
@@ -281,6 +296,7 @@ impl InstallCoordinator {
         Ok(OperationStatus {
             operation_id: active.as_ref().map(|a| a.id.clone()),
             phase: active.as_ref().map(|a| a.phase),
+            download: active.as_ref().and_then(|a| a.download),
         })
     }
     /// Local-only inspection; no feed requests or automatic recovery.
@@ -360,6 +376,7 @@ impl InstallCoordinator {
             token: token.clone(),
             committing: false,
             phase: "checking",
+            download: None,
         });
         Ok(Lease {
             inner: self.0.clone(),
@@ -454,9 +471,13 @@ impl InstallCoordinator {
             let verified = this
                 .0
                 .transport
-                .download_observed(plan, &cache, &lease.token, || {
-                    lease.phase("verifying_artifact")
-                })
+                .download_observed(
+                    plan,
+                    &cache,
+                    &lease.token,
+                    |received, total| lease.downloaded(received, total),
+                    || lease.phase("verifying_artifact"),
+                )
                 .await?;
             tokio::task::spawn_blocking(move || install_verified(lease, verified, before))
                 .await

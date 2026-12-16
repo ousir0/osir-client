@@ -323,13 +323,15 @@ impl ReleaseTransport {
         parent: &Path,
         cancel: &Cancellation,
     ) -> Result<VerifiedFile> {
-        self.download_observed(plan, parent, cancel, || {}).await
+        self.download_observed(plan, parent, cancel, |_, _| {}, || {})
+            .await
     }
     pub(super) async fn download_observed(
         &self,
         plan: ReleasePlan,
         parent: &Path,
         cancel: &Cancellation,
+        progress: impl FnMut(u64, u64) + Send,
         verifying: impl FnOnce() + Send,
     ) -> Result<VerifiedFile> {
         cancel.check()?;
@@ -356,6 +358,7 @@ impl ReleaseTransport {
                 plan.metadata().full_size,
                 cancel,
                 &budget,
+                progress,
                 |offset| self.artifact_response(&http, &plan, offset, &budget),
             )
             .await?;
@@ -571,6 +574,7 @@ async fn stream_artifact<F, Fut>(
     expected: u64,
     cancel: &Cancellation,
     budget: &RequestBudget,
+    mut progress: impl FnMut(u64, u64) + Send,
     mut response_for: F,
 ) -> Result<File>
 where
@@ -582,6 +586,8 @@ where
     }
     let mut temp = NamedTempFile::new_in(directory.path()).map_err(|_| DownloadError::Io)?;
     let mut size = 0u64;
+    let mut last_reported = 0;
+    progress(0, expected);
     'requests: loop {
         cancel.check()?;
         budget.charge()?;
@@ -607,6 +613,8 @@ where
                 .seek(SeekFrom::Start(0))
                 .map_err(|_| DownloadError::Io)?;
             size = 0;
+            last_reported = 0;
+            progress(0, expected);
         }
         loop {
             let chunk = tokio::select! {
@@ -627,6 +635,8 @@ where
                             .seek(SeekFrom::Start(0))
                             .map_err(|_| DownloadError::Io)?;
                         size = 0;
+                        last_reported = 0;
+                        progress(0, expected);
                     }
                     retry_transport(budget, cancel).await?;
                     continue 'requests;
@@ -640,6 +650,10 @@ where
             size = size
                 .checked_add(chunk.len() as u64)
                 .ok_or(DownloadError::Size)?;
+            if size == expected || size - last_reported >= 128 * 1024 {
+                progress(size, expected);
+                last_reported = size;
+            }
         }
         // A clean EOF at the wrong size is a protocol/size failure, not a
         // transport interruption; do not retry it or weaken range validation.
