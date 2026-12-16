@@ -30,5 +30,9 @@ jobs:
           if ($items.Count -ne 1) { throw 'Missing or ambiguous registration' }
           $item = $items[0]
           Write-Output "REGISTERED name=$($item.DisplayName) version=$($item.DisplayVersion) publisher=$($item.Publisher) root=$($item.InstallLocation) icon=$($item.DisplayIcon) id=$($item.PSChildName)"
-          $entry = Join-Path $item.InstallLocation 'WorkBuddy.exe'
+          $root = Join-Path $env:LOCALAPPDATA 'Programs\WorkBuddy'
+          $entry = Join-Path $root 'WorkBuddy.exe'
+          if ($item.DisplayIcon -ne "$entry,0" -or $item.Publisher -ne 'Tencent Technology (Shenzhen) Company Limited') { throw 'Unexpected registration' }
           Confirm-WorkBuddySignature $entry
+          Get-ChildItem -LiteralPath $root -Filter '*.exe' | ForEach-Object { Write-Output "APP $($_.Name) product=$($_.VersionInfo.ProductName) version=$($_.VersionInfo.ProductVersion)" }
+          Get-Process -Name 'WorkBuddy*' -ErrorAction SilentlyContinue | Select-Object -First 7 -Property Name,Path,MainWindowHandle | Format-List
