@@ -394,20 +394,35 @@ export function sourceSnapshot(directory = root) {
       stat.ctimeNs,
     ].map(String);
   }
-  function visit(relative) {
+  // Git has no empty directory entries. Commit directory markers only when
+  // visiting the first included file below them. A completely empty input
+  // tree must match the missing tree in a fresh checkout.
+  const pendingDirectories = [];
+  function visit(relative, rootInput = true) {
     const stat = statInput(relative);
     if (!stat) {
+      requireThat(rootInput, "Build input disappeared while scanning.");
       content.update(JSON.stringify(["missing", relative]) + "\0");
       return;
     }
     state.update(JSON.stringify([relative, ...metadata(stat)]) + "\0");
     if (stat.isDirectory()) {
-      content.update(JSON.stringify(["directory", relative]) + "\0");
+      const previous = fileCount;
+      pendingDirectories.push(relative);
       for (const name of readdirSync(join(sourceRoot, relative)).sort()) {
-        if (!excludedInputDirectories.has(name)) visit(relative + "/" + name);
+        if (!excludedInputDirectories.has(name))
+          visit(relative + "/" + name, false);
+      }
+      if (previous === fileCount) {
+        pendingDirectories.pop();
+        if (rootInput)
+          content.update(JSON.stringify(["missing", relative]) + "\0");
       }
       return;
     }
+    for (const directory of pendingDirectories)
+      content.update(JSON.stringify(["directory", directory]) + "\0");
+    pendingDirectories.length = 0;
     requireThat(
       stat.isFile(),
       "Build inputs must be regular files or directories.",

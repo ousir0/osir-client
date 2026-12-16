@@ -173,6 +173,27 @@ test("release source manifest includes all Rust compile-time fixtures", () => {
     assert.ok(snapshot.provenance.inputs.files.includes(path));
 });
 
+test("Git checkouts and source trees with leftover empty directories have identical fingerprints", () => {
+  const root = mkdtempSync(join(tmpdir(), "osir-git-inputs-"));
+  try {
+    mkdirSync(join(root, "src-tauri"));
+    const initial = sourceSnapshot(root).provenance.sourceSha256;
+    const empty = join(root, "src-tauri", "src", "removed", "subdir");
+    mkdirSync(empty, { recursive: true });
+    writeFileSync(join(empty, ".DS_Store"), "private");
+    assert.equal(sourceSnapshot(root).provenance.sourceSha256, initial);
+    writeFileSync(join(root, "src-tauri", "src", "lib.rs"), "fn main() {}");
+    const withSibling = sourceSnapshot(root).provenance.sourceSha256;
+    assert.notEqual(withSibling, initial);
+    writeFileSync(join(empty, "still-needed.rs"), "fn test() {}");
+    assert.notEqual(sourceSnapshot(root).provenance.sourceSha256, withSibling);
+    rmSync(join(root, "src-tauri", "src", "removed"), { recursive: true });
+    assert.equal(sourceSnapshot(root).provenance.sourceSha256, withSibling);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
 test("Rust include preflight rejects omitted files before a snapshot is exported", () => {
   const directory = mkdtempSync(join(tmpdir(), "osir-includes-"));
   try {

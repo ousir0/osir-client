@@ -94,7 +94,7 @@ function main() {
     );
     const target = join(output, relative);
     if (stat.isDirectory()) {
-      mkdirSync(target, { recursive: true, mode: 0o755 });
+      // Create parent directories lazily so a Git checkout has the same tree.
       for (const name of readdirSync(source).sort())
         if (!excluded.has(name)) copy(relative + "/" + name);
     } else {
