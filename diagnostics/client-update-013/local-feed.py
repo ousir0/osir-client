@@ -19,7 +19,7 @@ base64.b64decode(signature, validate=True)
 feed = json.dumps(
     {
         "version": "0.1.16",
-        "notes": "此版本未经 Apple 公证。首次打开若被 macOS 阻止，请前往“系统设置 → 隐私与安全”，允许打开。\n\n登录后可用右上角的“快速配置”安装或更新工具、选择密钥和配置模型。已有密钥可以切换分组，同一密钥在其他工具中的可用模型和计费也会随之变化。\n\n改进 Codex 和 WorkBuddy 下载与安装，修复部分旧版数据升级、连接状态误报和配置保存问题。正在使用的供应商也可以确认后删除。\n\nOSIR Anywhere 已停止服务。更新前请保存工作，更新后重新打开正在使用的工具。\n\n此 Windows 安装包未使用 Authenticode 签名；系统可能提示未知发布者。",
+        "notes": "此版本未经 Apple 公证。首次打开若被 macOS 阻止，请前往“系统设置 → 隐私与安全”，允许打开。\n\n此 Windows 安装包未使用 Authenticode 签名；系统可能提示未知发布者。\n\n登录后点右上角“快速配置”，安装工具并选择密钥和模型。切换分组会影响共用这把密钥的所有工具，可用模型和计费规则可能变化。\n改进 Codex 和 WorkBuddy 安装，修复部分升级、连接状态误报和配置保存问题。使用中的供应商也可确认后删除。\nOSIR Anywhere 已停用。请保存工作，更新后重新打开工具。",
         "platforms": {
             platform: {
                 "url": f"https://{host}{candidate_path}",
