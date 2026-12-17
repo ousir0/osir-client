@@ -198,18 +198,42 @@ try{
    const recognized = await evaluate(`window.__TAURI_INTERNALS__.invoke('check_app_update_available')`);
    assert.equal(recognized, '0.1.16');
   }
-  let ready=false;
-  for(let i=0;i<90;i++){
-   ready=await evaluate(`Array.from(document.querySelectorAll('button')).some(b=>${JSON.stringify(labels)}.includes(b.textContent.trim())&&!b.disabled)`);
-   if(ready)break;await delay(1000);
+  // A mounted button may be invisible or covered during the dialog transition.
+  const inspectTarget=()=>evaluate(`(()=>{
+    const b=Array.from(document.querySelectorAll('button')).find(el=>
+      ${JSON.stringify(labels)}.includes(el.textContent.trim()) && !el.disabled);
+    if(!b) return null;
+    for(let n=b;n;n=n.parentElement){
+      const style=getComputedStyle(n);
+      if(style.visibility!=='visible'||style.display==='none'||Number(style.opacity)<0.99) return null;
+    }
+    const r=b.getBoundingClientRect();
+    const x=Math.floor(r.left+r.width/2),y=Math.floor(r.top+r.height/2);
+    if(r.width<4||r.height<4||r.top<0||r.left<0||r.right>innerWidth||r.bottom>innerHeight) return null;
+    if(!b.contains(document.elementFromPoint(x,y)))return null;
+    return {x,y,label:b.textContent.trim(),width:innerWidth,height:innerHeight};
+  })()`);
+  let target;
+  const deadline=Date.now()+90000;
+  while(Date.now()<deadline){
+    const current=await inspectTarget();
+    if(current && JSON.stringify(current)===JSON.stringify(target)) break;
+    target=current;
+    await delay(350);
   }
-  assert.ok(ready,'Real update dialog did not offer installation');
+  assert.ok(target && Date.now()<deadline,'No stable, visible, unobstructed update action');
+  assert.deepEqual(await inspectTarget(),target);
   const before=await call('Page.captureScreenshot',{format:'png'});writeFileSync(join(directory,'updater-before.png'),Buffer.from(before.data,'base64'));
   if (process.env.OSIR_BASELINE_PREFLIGHT === '1') {
    writeFileSync(join(directory,'baseline-preflight.json'),JSON.stringify({passed:true,version,mode,updateButtonVisible:true,installedCandidate:false},null,2));
   } else {
-   const clicked=await evaluate(`(()=>{const b=Array.from(document.querySelectorAll('button')).find(b=>${JSON.stringify(labels)}.includes(b.textContent.trim())&&!b.disabled);if(!b)return null;b.click();return b.textContent.trim();})()`);assert.ok(labels.includes(clicked));
-   writeFileSync(join(directory,'updater-click.json'),JSON.stringify({passed:true,version,realUiButton:clicked,time:new Date().toISOString()},null,2));
+   const {x,y,label}=target;
+   await call('Input.dispatchMouseEvent',{type:'mouseMoved',x,y});
+   assert.deepEqual(await inspectTarget(),target);
+   await call('Input.dispatchMouseEvent',{type:'mousePressed',x,y,button:'left',buttons:1,clickCount:1});
+   await call('Input.dispatchMouseEvent',{type:'mouseReleased',x,y,button:'left',buttons:0,clickCount:1});
+   const click={passed:true,version,realUiButton:label,hitTested:true,pointer:target,time:new Date().toISOString()};
+   writeFileSync(join(directory,'updater-click.json'),JSON.stringify(click,null,2));
    await delay(1000);
   }
  }else{
