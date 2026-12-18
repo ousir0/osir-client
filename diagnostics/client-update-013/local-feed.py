@@ -13,13 +13,13 @@ installer = Path(sys.argv[2])
 host = "osirclaw.com"
 platform = os.environ.get("OSIR_ACCEPTANCE_PLATFORM", "windows-x86_64")
 candidate_name = "setup.exe" if platform == "windows-x86_64" else "candidate.app.tar.gz"
-candidate_path = f"/acceptance/0.1.16/{candidate_name}"
+candidate_path = f"/acceptance/0.1.17/{candidate_name}"
 signature = os.environ["UPDATER_SIGNATURE"]
 base64.b64decode(signature, validate=True)
 feed = json.dumps(
     {
-        "version": "0.1.16",
-        "notes": "此版本未经 Apple 公证。首次打开若被 macOS 阻止，请前往“系统设置 → 隐私与安全”，允许打开。\n\n此 Windows 安装包未使用 Authenticode 签名；系统可能提示未知发布者。\n\n登录后点右上角“快速配置”，安装工具并选择密钥和模型。切换分组会影响共用这把密钥的所有工具，可用模型和计费规则可能变化。\n改进 Codex 和 WorkBuddy 安装，修复部分升级、连接状态误报和配置保存问题。使用中的供应商也可确认后删除。\nOSIR Anywhere 已停用。请保存工作，更新后重新打开工具。",
+        "version": "0.1.17",
+        "notes": "此版本未经 Apple 公证。首次打开若被 macOS 阻止，请前往“系统设置 → 隐私与安全”，允许打开。\n\n此 Windows 安装包未使用 Authenticode 签名；系统可能提示未知发布者。\n\n修复账户登录状态卡住后，密钥和分组反复刷新失败的问题。需要重新登录时，客户端会提示重新授权。",
         "platforms": {
             platform: {
                 "url": f"https://{host}{candidate_path}",

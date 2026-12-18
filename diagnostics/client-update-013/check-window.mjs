@@ -196,7 +196,7 @@ try{
   const labels = mode === 'recovery' ? ['升级应用', 'Upgrade app'] : ['更新并重启', 'Update and restart'];
   if (mode === 'recovery') {
    const recognized = await evaluate(`window.__TAURI_INTERNALS__.invoke('check_app_update_available')`);
-   assert.equal(recognized, '0.1.16');
+   assert.equal(recognized, '0.1.17');
   }
   // A mounted button may be invisible or covered during the dialog transition.
   const inspectTarget=()=>evaluate(`(()=>{
