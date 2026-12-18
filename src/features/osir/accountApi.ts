@@ -189,6 +189,9 @@ export function useAccountSession() {
       return applyAccountSession(client, status);
     },
     enabled: native(),
+    // These queries use Tauri IPC. The webview's online flag cannot tell
+    // whether the native account service is reachable.
+    networkMode: "always",
     retry: false,
     retryOnMount: false,
     staleTime: Infinity,
@@ -269,6 +272,7 @@ export function useAccountResource<T>(
       return reply;
     },
     enabled: native() && visible && !!session.data?.connected && enabled,
+    networkMode: "always",
     retry: (failures, error) => failures < 1 && isRetryableAccountRead(error),
     // Native failures cool down for five seconds. A bounded retry after that
     // window also covers a hidden drawer becoming active again.

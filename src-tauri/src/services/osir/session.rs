@@ -1167,22 +1167,21 @@ impl<B: CredentialBackend + 'static> AuthManager<B> {
             .as_ref()
             .map_or_else(|| self.status().generation, |(g, _)| *g);
         let _operation = self.operation.lock().await;
-        self.check(generation)?;
-        let record = self
-            .state
-            .lock()
-            .unwrap()
-            .record
-            .clone()
-            .ok_or(SessionError::Unauthorized)?;
+        let record = {
+            let state = self.state.lock().unwrap();
+            if state.generation != generation {
+                return Err(SessionError::Superseded);
+            }
+            if state.refresh_blocked {
+                return Err(SessionError::Unavailable);
+            }
+            state.record.clone().ok_or(SessionError::Unauthorized)?
+        };
         let force_refresh = rejected
             .as_ref()
             .is_some_and(|(_, previous)| Arc::ptr_eq(previous, &record));
         if !force_refresh && record.expires_at > chrono::Utc::now().timestamp() + 60 {
             return Ok((generation, record));
-        }
-        if self.state.lock().unwrap().refresh_blocked {
-            return Err(SessionError::Unavailable);
         }
         self.rotate(record, generation).await
     }
@@ -1281,8 +1280,26 @@ impl<B: CredentialBackend + 'static> AuthManager<B> {
             let _ = self
                 .delete(record.account_id.clone(), record.slot.clone())
                 .await;
-        } else if result.is_err() {
-            if !self.state.lock().unwrap().refresh_blocked {
+        } else if let Err(error) = &result {
+            let refresh_blocked = {
+                let mut state = self.state.lock().unwrap();
+                if state.generation != generation {
+                    return Err(SessionError::Superseded);
+                }
+                if state.refresh_blocked {
+                    // The saved credential remains available for explicit
+                    // cleanup. Clear the live profile and retire its cache
+                    // generation so old requests cannot revive this login.
+                    if state.profile.take().is_some() {
+                        state.invalidate();
+                        state.refresh_blocked = true;
+                    }
+                    state.recovery = SessionRecovery::Blocked;
+                    log::warn!("OSIR account refresh requires authorization: reason={error:?}");
+                }
+                state.refresh_blocked
+            };
+            if !refresh_blocked {
                 self.preserve_refresh_session(record, generation)?;
             }
         }
@@ -2123,7 +2140,12 @@ assert Handler.index == 11 and not Handler.failed
         let mut expired = record();
         expired.expires_at = 1;
         let previous = Arc::new(expired);
-        manager.state.lock().unwrap().record = Some(previous.clone());
+        {
+            let mut state = manager.state.lock().unwrap();
+            state.record = Some(previous.clone());
+            state.profile = Some(profile());
+        }
+        assert!(manager.status().connected);
         assert!(manager.access().await.is_err());
         worker.join().unwrap();
         assert!(!manager.status().connected);
@@ -2135,8 +2157,12 @@ assert Handler.index == 11 and not Handler.failed
             &previous
         ));
         assert!(manager.access().await.is_err());
-        assert!(manager.recover_existing_for_generation(0).await.is_err());
-        assert_eq!(manager.status().generation, 0);
+        assert_eq!(manager.status().generation, 1);
+        assert!(manager.recover_existing_for_generation(1).await.is_err());
+        let ready = manager.abandon_saved_login(1).unwrap();
+        assert_eq!(ready.recovery, SessionRecovery::Idle);
+        assert_eq!(ready.generation, 2);
+        assert!(!ready.connected);
     }
 
     #[tokio::test]

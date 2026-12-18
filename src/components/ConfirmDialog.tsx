@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useState, type ComponentProps } from "react";
 import {
   Dialog,
   DialogContent,
@@ -27,6 +27,7 @@ interface ConfirmDialogProps {
   checkboxDefaultChecked?: boolean;
   pending?: boolean;
   confirmDisabled?: boolean;
+  onCloseAutoFocus?: ComponentProps<typeof DialogContent>["onCloseAutoFocus"];
   onConfirm: (checkboxChecked: boolean) => void;
   onCancel: () => void;
 }
@@ -44,6 +45,7 @@ export function ConfirmDialog({
   checkboxDefaultChecked = false,
   pending = false,
   confirmDisabled = false,
+  onCloseAutoFocus,
   onConfirm,
   onCancel,
 }: ConfirmDialogProps) {
@@ -71,7 +73,11 @@ export function ConfirmDialog({
         }
       }}
     >
-      <DialogContent className={cn("max-w-sm", className)} zIndex={zIndex}>
+      <DialogContent
+        className={cn("max-w-sm", className)}
+        zIndex={zIndex}
+        onCloseAutoFocus={onCloseAutoFocus}
+      >
         <DialogHeader className="space-y-3 border-b-0 bg-transparent pb-0">
           <DialogTitle className="flex items-center gap-2 text-lg font-semibold">
             <IconComponent className={iconClass} />

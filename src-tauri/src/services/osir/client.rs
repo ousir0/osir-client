@@ -411,11 +411,15 @@ impl AccountClient {
             .admit(RequestClass::Standard)
             .await
             .map_err(admission_error)?;
-        let response = self
-            .http
-            .execute(request)
-            .await
-            .map_err(|_| AccountError::AuthOutcomeUnknown)?;
+        let response = self.http.execute(request).await.map_err(|error| {
+            // A connection failure occurs before the HTTP request is
+            // sent. A response timeout or disconnect can follow a write.
+            if matches!(endpoint, AuthEndpoint::Refresh) && error.is_connect() {
+                AccountError::Unavailable
+            } else {
+                AccountError::AuthOutcomeUnknown
+            }
+        })?;
         observe_headers(&guard, &response);
         let successful_status = response.status().is_success();
         let data = read_response(response).await.map_err(|error| {
@@ -692,6 +696,33 @@ pub(super) mod tests {
         };
         (client, worker)
     }
+
+    #[tokio::test]
+    async fn refresh_distinguishes_failed_handshake_from_lost_response() {
+        let (client, worker) = response_fixture("");
+        let body = serde_json::json!({"refresh_token": "fixture"});
+        assert_eq!(
+            client
+                .auth_post::<serde_json::Value, _>(AuthEndpoint::Refresh, &body)
+                .await,
+            Err(AccountError::AuthOutcomeUnknown)
+        );
+        worker.join().unwrap();
+
+        // The fixture answers the TLS ClientHello with plain HTTP, so the
+        // handshake fails before the client can send an HTTP request.
+        let (mut client, worker) =
+            response_fixture("HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\n\r\n");
+        client.base.set_scheme("https").unwrap();
+        assert_eq!(
+            client
+                .auth_post::<serde_json::Value, _>(AuthEndpoint::Refresh, &body)
+                .await,
+            Err(AccountError::Unavailable)
+        );
+        worker.join().unwrap();
+    }
+
     #[tokio::test]
     async fn response_headers_apply_account_cooldown_even_for_create_error() {
         let (client, worker) = response_fixture("HTTP/1.1 503 Service Unavailable\r\nRetry-After: 30\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");

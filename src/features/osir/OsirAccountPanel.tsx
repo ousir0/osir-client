@@ -46,6 +46,7 @@ export function OsirAccountPanel({
   const cancelling = useRef(false);
   const recovering = useRef(false);
   const replacing = useRef(false);
+  const reauthorizeTrigger = useRef<HTMLButtonElement | null>(null);
   const [reauthorizeGeneration, setReauthorizeGeneration] = useState<
     number | null
   >(null);
@@ -319,7 +320,10 @@ export function OsirAccountPanel({
       type="button"
       className="osir-welcome-reauthorize"
       disabled={reauthorizeGeneration !== null}
-      onClick={() => setReauthorizeGeneration(session.data?.generation ?? null)}
+      onClick={(event) => {
+        reauthorizeTrigger.current = event.currentTarget;
+        setReauthorizeGeneration(session.data?.generation ?? null);
+      }}
     >
       重新授权
     </button>
@@ -335,6 +339,12 @@ export function OsirAccountPanel({
       className="osir-welcome-reauthorize-dialog"
       pending={busy}
       onConfirm={() => void reauthorize()}
+      onCloseAutoFocus={(event) => {
+        if (reauthorizeTrigger.current?.isConnected) {
+          event.preventDefault();
+          reauthorizeTrigger.current.focus();
+        }
+      }}
       onCancel={() => {
         if (!replacing.current) setReauthorizeGeneration(null);
       }}
@@ -369,7 +379,7 @@ export function OsirAccountPanel({
                   ? session.isPending || restoring || busy
                   : false)
             }
-            onClick={() => {
+            onClick={(event) => {
               if (!desktop) {
                 setMessage("请在桌面客户端中授权登录 OSIRAPI。");
               } else if (waiting) {
@@ -382,7 +392,8 @@ export function OsirAccountPanel({
               ) {
                 void retrySaved();
               } else if (recovery === "blocked") {
-                void logout();
+                reauthorizeTrigger.current = event.currentTarget;
+                setReauthorizeGeneration(session.data?.generation ?? null);
               } else {
                 void authorize();
               }
@@ -407,9 +418,7 @@ export function OsirAccountPanel({
                   : recovery === "retryable" || recovery === "unlock_required"
                     ? "恢复登录"
                     : recovery === "blocked"
-                      ? busy
-                        ? "正在退出…"
-                        : "退出已保存账户"
+                      ? "重新授权"
                       : "授权登录OSIRAPI"}
           </button>
           <p className="osir-welcome-note" role="status">
@@ -427,7 +436,7 @@ export function OsirAccountPanel({
                         ? "已保存的登录无法恢复，请重新授权。"
                         : "在浏览器中安全授权，完成后自动返回客户端"}
           </p>
-          {reauthorizeButton}
+          {recovery !== "blocked" && reauthorizeButton}
           {message && (
             <p
               className="osir-welcome-feedback"
