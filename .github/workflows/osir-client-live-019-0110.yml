@@ -1,4 +1,4 @@
-name: OSIR real Codex AppX deployment contrast
+name: OSIR Codex AppX target shutdown contrast
 on:
   workflow_dispatch:
 
@@ -20,13 +20,13 @@ jobs:
           persist-credentials: false
           sparse-checkout: diagnostics/codex-appx-lock.ps1
           sparse-checkout-cone-mode: false
-      - name: Compare real old MSIX install, registration and upgrades
+      - name: Compare ordinary upgrade and package-scoped retry
         shell: powershell
         run: ./diagnostics/codex-appx-lock.ps1
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         if: always()
         with:
-          name: codex-appx-contrast-${{ matrix.runner }}-${{ github.run_id }}-${{ github.run_attempt }}
+          name: codex-appx-force-contrast-${{ matrix.runner }}-${{ github.run_id }}-${{ github.run_attempt }}
           path: ${{ runner.temp }}/osir-appx-lock-evidence/
           if-no-files-found: error
           retention-days: 14
