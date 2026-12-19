@@ -173,7 +173,7 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw 'Test fixture patch does not match frozen source' }
           git -C $testRoot apply -- $patch
           if ($LASTEXITCODE -ne 0 -or @(git -C $testRoot status --porcelain).Count -ne 1 -or (git -C $testRoot diff --name-only) -cne $fixtureFile) { throw 'Unexpected changes to native test checkout' }
-          $env:OSIR_QA_NODE_EXE = (Get-Command node.exe -CommandType Application).Source
+          $env:OSIR_QA_NODE_EXE = (node -p process.execPath)
           $nodeVersion = & $env:OSIR_QA_NODE_EXE --version
           if ($LASTEXITCODE -ne 0 -or $nodeVersion -cne "v$((Get-Content .node-version -Raw).Trim())") { throw 'Unexpected Node version for npm argument fixture' }
           $filters = @(
