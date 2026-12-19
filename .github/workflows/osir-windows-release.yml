@@ -150,53 +150,135 @@ jobs:
         run: pnpm install --frozen-lockfile
 
       - name: Validate unsigned Windows packaging configuration
-        run: node scripts/osir-build-windows.mjs $env:OSIR_CHANNEL --check
+        run: |
+          if ((git rev-parse HEAD) -cne $env:OSIR_SOURCE_HEAD -or (git status --porcelain)) { throw 'Windows packaging requires the unchanged frozen checkout' }
+          $env:GITHUB_SHA = $env:OSIR_SOURCE_HEAD
+          node scripts/osir-ci-artifact.mjs preflight $env:OSIR_CHANNEL x86_64-pc-windows-msvc
+          if ($LASTEXITCODE -ne 0) { throw 'Frozen source verification failed immediately before packaging' }
+          node scripts/osir-build-windows.mjs $env:OSIR_CHANNEL --check
 
-      - name: Verify native Windows configuration backup lifecycle and ACLs
+      - name: Compile and run all original Windows filters in a separate test checkout
         timeout-minutes: 90
         run: |
-          cargo test --release --locked --target x86_64-pc-windows-msvc --manifest-path src-tauri/Cargo.toml --lib tool_backup -- --test-threads=1
-          if ($LASTEXITCODE -ne 0) { throw 'Windows backup lifecycle tests failed' }
-          cargo test --release --locked --target x86_64-pc-windows-msvc --manifest-path src-tauri/Cargo.toml --lib tool_lifecycle_windows -- --test-threads=1
-          if ($LASTEXITCODE -ne 0) { throw 'Windows CLI runtime repair tests failed' }
-          cargo test --release --locked --target x86_64-pc-windows-msvc --manifest-path src-tauri/Cargo.toml --lib windows_cli_ -- --test-threads=1
-          if ($LASTEXITCODE -ne 0) { throw 'Windows CLI discovery tests failed' }
+          $testRoot = Join-Path $env:RUNNER_TEMP "osir-native-tests-$env:GITHUB_RUN_ID-$env:GITHUB_RUN_ATTEMPT"
+          $fixtureFile = 'src-tauri/src/commands/tool_lifecycle_windows.rs'
+          $evidence = Join-Path $env:RUNNER_TEMP 'osir-native-test-evidence'
+          New-Item -ItemType Directory -Path $evidence | Out-Null
+          git worktree add --detach $testRoot $env:OSIR_SOURCE_HEAD
+          if ($LASTEXITCODE -ne 0) { throw 'Cannot create independent native test checkout' }
+          if ((git -C $testRoot rev-parse HEAD) -cne $env:OSIR_SOURCE_HEAD) { throw 'Wrong test checkout commit' }
+          $patch = Join-Path $evidence 'npm-fixture.patch'
+          [IO.File]::WriteAllBytes($patch, [Convert]::FromBase64String('LS0tIGEvc3JjLXRhdXJpL3NyYy9jb21tYW5kcy90b29sX2xpZmVjeWNsZV93aW5kb3dzLnJzCisrKyBiL3NyYy10YXVyaS9zcmMvY29tbWFuZHMvdG9vbF9saWZlY3ljbGVfd2luZG93cy5ycwpAQCAtNzUxLDkgKzc1MSwxOSBAQAogICAgICAgICBsZXQgcnVudGltZSA9IHJvb3QucGF0aCgpLmpvaW4oIk5vZGUgcnVudGltZSIpOwogICAgICAgICBzdGQ6OmZzOjpjcmVhdGVfZGlyKCZydW50aW1lKS51bndyYXAoKTsKICAgICAgICAgbGV0IG5wbSA9IHJ1bnRpbWUuam9pbigibnBtLmNtZCIpOworICAgICAgICBsZXQgbm9kZSA9IFBhdGhCdWY6OmZyb20oc3RkOjplbnY6OnZhcl9vcygiT1NJUl9RQV9OT0RFX0VYRSIpLnVud3JhcCgpKTsKKyAgICAgICAgYXNzZXJ0IShub2RlLmlzX2Fic29sdXRlKCkgJiYgbm9kZS5pc19maWxlKCkpOworICAgICAgICBzdGQ6OmZzOjp3cml0ZSgKKyAgICAgICAgICAgIHJ1bnRpbWUuam9pbigiYXJndi5janMiKSwKKyAgICAgICAgICAgICJwcm9jZXNzLnN0ZG91dC53cml0ZShKU09OLnN0cmluZ2lmeShwcm9jZXNzLmFyZ3Yuc2xpY2UoMikpKTsiLAorICAgICAgICApCisgICAgICAgIC51bndyYXAoKTsKICAgICAgICAgc3RkOjpmczo6d3JpdGUoCiAgICAgICAgICAgICAmbnBtLAotICAgICAgICAgICAgIkBlY2hvIG9mZlxyXG5pZiBub3QgXCIlfjNcIj09XCItLXByZWZpeFwiIGV4aXQgL2IgMVxyXG5lY2hvIFwiJX40XCJcclxuZWNobyAlfjZcclxuIiwKKyAgICAgICAgICAgIGZvcm1hdCEoCisgICAgICAgICAgICAgICAgIkBlY2hvIG9mZlxyXG57fSBcIiV+ZHAwYXJndi5janNcIiAlKlxyXG4iLAorICAgICAgICAgICAgICAgIHdpbl9xdW90ZV9wYXRoX2Zvcl9iYXRjaChub2RlLnRvX3N0cigpLnVud3JhcCgpKSwKKyAgICAgICAgICAgICksCiAgICAgICAgICkKICAgICAgICAgLnVud3JhcCgpOwogICAgICAgICBsZXQgY29tbWFuZCA9IG5wbV91cGRhdGVfY29tbWFuZF9mb3JfcGF0aHMoImNvZGV4IiwgJm5wbSwgJnByZWZpeCkudW53cmFwKCk7CkBAIC03NzIsMTEgKzc4MiwxNiBAQAogICAgICAgICAgICAgLnVud3JhcCgpOwogICAgICAgICBhc3NlcnQhKG91dHB1dC5zdGF0dXMuc3VjY2VzcygpKTsKICAgICAgICAgbGV0IG91dHB1dCA9IGRlY29kZV9jb21tYW5kX291dHB1dCgmb3V0cHV0LnN0ZG91dCk7CisgICAgICAgIGxldCBhcmdzOiBWZWM8U3RyaW5nPiA9IHNlcmRlX2pzb246OmZyb21fc3RyKCZvdXRwdXQpLnVud3JhcCgpOwogICAgICAgICBhc3NlcnRfZXEhKAotICAgICAgICAgICAgb3V0cHV0LmxpbmVzKCkuY29sbGVjdDo6PFZlYzxfPj4oKSwKKyAgICAgICAgICAgIGFyZ3MsCiAgICAgICAgICAgICBbCi0gICAgICAgICAgICAgICAgZm9ybWF0ISgiXCJ7fVwiIiwgcHJlZml4LmRpc3BsYXkoKSkuYXNfc3RyKCksCi0gICAgICAgICAgICAgICAgIi0taW5jbHVkZT1vcHRpb25hbCIKKyAgICAgICAgICAgICAgICAiaSIsCisgICAgICAgICAgICAgICAgIi1nIiwKKyAgICAgICAgICAgICAgICAiLS1wcmVmaXgiLAorICAgICAgICAgICAgICAgIHByZWZpeC50b19zdHIoKS51bndyYXAoKSwKKyAgICAgICAgICAgICAgICAiQG9wZW5haS9jb2RleEBsYXRlc3QiLAorICAgICAgICAgICAgICAgICItLWluY2x1ZGU9b3B0aW9uYWwiLAogICAgICAgICAgICAgXSwKICAgICAgICAgKTsKICAgICB9Cg=='))
+          git -C $testRoot apply --check -- $patch
+          if ($LASTEXITCODE -ne 0) { throw 'Test fixture patch does not match frozen source' }
+          git -C $testRoot apply -- $patch
+          if ($LASTEXITCODE -ne 0 -or @(git -C $testRoot status --porcelain).Count -ne 1 -or (git -C $testRoot diff --name-only) -cne $fixtureFile) { throw 'Unexpected changes to native test checkout' }
+          $env:OSIR_QA_NODE_EXE = (Get-Command node.exe -CommandType Application).Source
+          $nodeVersion = & $env:OSIR_QA_NODE_EXE --version
+          if ($LASTEXITCODE -ne 0 -or $nodeVersion -cne "v$((Get-Content .node-version -Raw).Trim())") { throw 'Unexpected Node version for npm argument fixture' }
+          $filters = @(
+            'tool_backup'
+            'tool_lifecycle_windows'
+            'windows_cli_'
+            'osir_identity::tests'
+            'commands::osir_tools::windows_support::tests'
+            'services::osir::windows_codex_package::tests'
+            'services::osir::windows_codex_download::tests'
+            'windows_installer::tests::deployment_errors'
+            'database::compatibility::tests'
+            'tool_lifecycle_windows::tests'
+            'osir_launcher::tests'
+            'mode::controller'
+            'services::provider'
+            'services::osir::session'
+            'services::osir::image_binding::tests'
+            'commands::osir::recovery::tests'
+            'dsh_'
+            'startup::tests'
+            'update_installation_rejects_overlap'
+            'proxy::server'
+            'services::proxy::tests'
+            'proxy::content_encoding::tests'
+            'a1_'
+            'migration_preflight'
+            'database_file_protection'
+            'complete_sql_export'
+            'services::osir::key_creation_state::tests'
+            'uncertain_create_after_restart_never_sends_a_second_post'
+            'window_fit::tests'
+            'codex_config::tests'
+            'transform_codex_anthropic::tests'
+          )
+          $env:OSIR_NATIVE_TEST_ROOT = $testRoot
+          Push-Location -LiteralPath $testRoot
+          try {
+            $compile = Join-Path $evidence 'cargo-test-build.jsonl'
+            cargo test --release --locked --target x86_64-pc-windows-msvc --manifest-path src-tauri/Cargo.toml --lib --no-run --message-format=json > $compile
+            if ($LASTEXITCODE -ne 0) { throw 'Compilation of the native test executable failed' }
+            $executables = @(
+              Get-Content -LiteralPath $compile |
+                ForEach-Object { ConvertFrom-Json $_ } |
+                Where-Object { $_.reason -eq 'compiler-artifact' -and $_.target.name -eq 'cc_switch_lib' -and $_.profile.test -and $_.executable } |
+                ForEach-Object { $_.executable }
+            )
+            if ($executables.Count -ne 1 -or !(Test-Path -LiteralPath $executables[0] -PathType Leaf)) { throw 'Expected one compiled cc_switch_lib test program' }
+            Set-Location -LiteralPath (Join-Path $testRoot 'src-tauri')
+            $nativeExe = (Resolve-Path -LiteralPath $executables[0]).Path
+            $exeSha = (Get-FileHash -LiteralPath $nativeExe -Algorithm SHA256).Hash.ToLowerInvariant()
+            $listing = & $nativeExe --list --format terse @filters
+            if ($LASTEXITCODE -ne 0) { throw 'Could not enumerate native tests' }
+            $selected = @($listing | ForEach-Object { if ($_ -match '^(.*): test$') { $Matches[1] } })
+            if ($selected.Count -lt $filters.Count) { throw 'The test runner did not select the full union of filters' }
+            $results = & $nativeExe --test-threads=1 --format pretty @filters
+            $runCode = $LASTEXITCODE
+            $results | Tee-Object -FilePath (Join-Path $evidence 'native-tests.log')
+            if ($runCode -ne 0) { throw 'A native Windows regression failed' }
+            $passed = @($results | ForEach-Object { if ($_ -match '^test (.+) \.\.\. ok$') { $Matches[1] } })
+            $ignored = @($results | ForEach-Object { if ($_ -match '^test (.+) \.\.\. ignored(?:, .*)?$') { $Matches[1] } })
+            if (Compare-Object ($selected | Sort-Object) (@($passed + $ignored) | Sort-Object)) { throw 'Native test output does not match the enumerated union' }
+            foreach ($filter in $filters) {
+              $matched = @($selected | Where-Object { $_.Contains($filter) }).Count
+              $successful = @($passed | Where-Object { $_.Contains($filter) }).Count
+              if ($matched -lt 1 -or $successful -lt 1) { throw "No passing coverage for $filter" }
+              Write-Host "NATIVE_FILTER filter=$filter matched=$matched passed=$successful"
+            }
+            $patchSha = (Get-FileHash -LiteralPath $patch -Algorithm SHA256).Hash.ToLowerInvariant()
+            Write-Host "NATIVE_TEST_BINDING checkout=$env:OSIR_SOURCE_HEAD fixture=$fixtureFile patchSha256=$patchSha exeSha256=$exeSha node=$nodeVersion"
+            "OSIR_NATIVE_TEST_ROOT=$testRoot" >> $env:GITHUB_ENV
+            "OSIR_NATIVE_TEST_EXE=$nativeExe" >> $env:GITHUB_ENV
+            "OSIR_NATIVE_TEST_EXE_SHA=$exeSha" >> $env:GITHUB_ENV
+          } finally {
+            Pop-Location
+            if (git status --porcelain) { throw 'The frozen product checkout changed during native tests' }
+          }
 
-      - name: Verify existing Codex package discovery and installer identity fixtures
-        run: |
-          cargo test --release --locked --target x86_64-pc-windows-msvc --manifest-path src-tauri/Cargo.toml --lib osir_identity::tests -- --test-threads=1
-          if ($LASTEXITCODE -ne 0) { throw 'Windows startup migration tests failed' }
-          cargo test --release --locked --target x86_64-pc-windows-msvc --manifest-path src-tauri/Cargo.toml --lib commands::osir_tools::windows_support::tests -- --test-threads=1
-          if ($LASTEXITCODE -ne 0) { throw 'Windows installed-tool identity tests failed' }
-          cargo test --release --locked --target x86_64-pc-windows-msvc --manifest-path src-tauri/Cargo.toml --lib services::osir::windows_codex_package::tests -- --test-threads=1
-          if ($LASTEXITCODE -ne 0) { throw 'Windows Codex package identity tests failed' }
-          cargo test --release --locked --target x86_64-pc-windows-msvc --manifest-path src-tauri/Cargo.toml --lib services::osir::windows_codex_download::tests -- --test-threads=1
-          if ($LASTEXITCODE -ne 0) { throw 'Windows Codex download and cancellation tests failed' }
-          cargo test --release --locked --target x86_64-pc-windows-msvc --manifest-path src-tauri/Cargo.toml --lib windows_installer::tests::deployment_errors -- --test-threads=1
-          if ($LASTEXITCODE -ne 0) { throw 'Windows deployment recovery checks failed' }
       - name: Verify a registered Codex installation, local repair and upgrade
         if: inputs.verify_codex_upgrade
-        shell: pwsh
         env:
           OSIR_DISPOSABLE_CODEX_QA: "1"
         run: |
-          $result = cargo test --release --locked --target x86_64-pc-windows-msvc --manifest-path src-tauri/Cargo.toml --lib disposable_codex_install_repair_upgrade -- --ignored --nocapture --test-threads=1 | Out-String
-          Write-Host $result
-          if ($LASTEXITCODE -ne 0 -or $result -notmatch '1 passed; 0 failed') { throw 'Real Codex installation and repair verification failed' }
-
-      - name: Verify provider switching, credential recovery and update ownership
-        run: |
-          $filters = @('database::compatibility::tests', 'tool_lifecycle_windows::tests', 'osir_launcher::tests', 'mode::controller', 'services::provider', 'services::osir::session', 'services::osir::image_binding::tests', 'commands::osir::recovery::tests', 'dsh_', 'startup::tests', 'update_installation_rejects_overlap', 'proxy::server', 'services::proxy::tests', 'proxy::content_encoding::tests', 'a1_', 'migration_preflight', 'database_file_protection', 'complete_sql_export', 'services::osir::key_creation_state::tests', 'uncertain_create_after_restart_never_sends_a_second_post', 'window_fit::tests', 'codex_config::tests', 'transform_codex_anthropic::tests')
-          foreach ($filter in $filters) {
-            $result = cargo test --release --locked --target x86_64-pc-windows-msvc --manifest-path src-tauri/Cargo.toml --lib $filter -- --test-threads=1 | Out-String
+          $scenario = 'disposable_codex_install_repair_upgrade'
+          $exeSha = (Get-FileHash -LiteralPath $env:OSIR_NATIVE_TEST_EXE -Algorithm SHA256).Hash.ToLowerInvariant()
+          if ($exeSha -cne $env:OSIR_NATIVE_TEST_EXE_SHA) { throw 'The native test executable changed before Codex acceptance' }
+          Write-Host "CODEX_TEST_BINDING exeSha256=$exeSha scenario=$scenario"
+          Push-Location -LiteralPath (Join-Path $env:OSIR_NATIVE_TEST_ROOT 'src-tauri')
+          try {
+            $result = & $env:OSIR_NATIVE_TEST_EXE --ignored --nocapture --test-threads=1 $scenario | Out-String
             $code = $LASTEXITCODE
             Write-Host $result
-            if ($code -ne 0 -or $result -notmatch "test result: ok\. [1-9][0-9]* passed;") { throw "Native regression failed or selected no tests: $filter" }
+            if ($code -ne 0 -or $result -notmatch '1 passed; 0 failed') { throw 'Real Codex installation and repair verification failed' }
+          } finally {
+            Pop-Location
           }
 
       - name: Build unsigned NSIS installer and embedded application
         timeout-minutes: 90
-        run: node scripts/osir-build-windows.mjs $env:OSIR_CHANNEL
+        run: |
+          if ((git rev-parse HEAD) -cne $env:OSIR_SOURCE_HEAD -or (git status --porcelain)) { throw 'Windows packaging requires the unchanged frozen checkout' }
+          $env:GITHUB_SHA = $env:OSIR_SOURCE_HEAD
+          node scripts/osir-ci-artifact.mjs preflight $env:OSIR_CHANNEL x86_64-pc-windows-msvc
+          if ($LASTEXITCODE -ne 0) { throw 'Frozen source verification failed immediately before packaging' }
+          node scripts/osir-build-windows.mjs $env:OSIR_CHANNEL
 
       - name: Validate pending artifacts and source provenance
         id: packaged
