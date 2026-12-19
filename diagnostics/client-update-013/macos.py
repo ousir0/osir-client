@@ -31,21 +31,16 @@ arch, scenario, candidate_dir, schema = sys.argv[1:]
 assert arch in {"aarch64", "x86_64"} and scenario in {"ordinary", "schema31"}
 assert os.uname().machine == {"aarch64": "arm64", "x86_64": "x86_64"}[arch]
 platform = f"darwin-{arch}"
-baseline_hash = {
-    "aarch64": "f1691b6aa662f27e87dfd5f0cf1d7628c7799de8e12820127e5db258b081c533",
-    "x86_64": "062c49bd43c06474516f72937e753a8cf00f7cc38e51d157276b85f0576e85ac",
-}[arch]
-base_release = "prod-0.1.12.build.1" if scenario == "schema31" else "prod-0.1.16"
-base_version = "0.1.12+1" if scenario == "schema31" else "0.1.16"
-if scenario == "ordinary":
-    baseline_hash = {
-        "aarch64": "d495575c7748e9c7b2cdfcc4a4ff16000248e1ccbc311fb2861236d70025bf64",
-        "x86_64": "07b980b899056c62b63eadeb879c0ba18d7f753860ea5d14a0cfbdb2b443a84c",
-    }[arch]
+sources = Path(__file__).resolve().parent
+pin = json.loads((sources / "baselines-018.json").read_text())[scenario]
+base_release, base_version = pin["release"], pin["version"]
+baseline_artifact = pin["artifacts"][platform]
+source_head, source_sha = (os.environ[key] for key in ("OSIR_SOURCE_HEAD", "OSIR_SOURCE_SHA256"))
+assert re.fullmatch(r"[a-f0-9]{40}", source_head)
+assert re.fullmatch(r"[a-f0-9]{64}", source_sha)
 
 root = Path(os.environ["RUNNER_TEMP"]).resolve() / "osir-real-update"
 out = Path(os.environ["RUNNER_TEMP"]).resolve() / "osir-update-evidence"
-sources = Path(__file__).resolve().parent
 database = Path.home() / ".osir_client/osir_client.db"
 assert not database.parent.exists(), "Existing application data in runner profile"
 assert subprocess.run(["pgrep", "-x", "osir_client"]).returncode == 1, "Existing app process"
@@ -60,9 +55,10 @@ archive = root / "baseline.tar.gz"
 objects = "https://osirvedio.cn-nb1.rains3.com/osir-client/releases"
 stage(f"Downloading the production {arch} baseline")
 run("curl", "--fail", "--silent", "--show-error", "--max-time", "420", "--speed-limit", "1024", "--speed-time", "90",
-    "--output", archive, f"{objects}/{base_release}/OSIR-Client-{base_release}-{target}.app.tar.gz",
+    "--output", archive, f"{objects}/{base_release}/{baseline_artifact['name']}",
     timeout=430)
-assert hash_of(archive) == baseline_hash
+assert archive.stat().st_size == baseline_artifact["bytes"]
+assert hash_of(archive) == baseline_artifact["sha256"]
 run("tar", "-xzf", archive, "-C", root)
 app = root / "OSIR Client.app"
 binary = app / "Contents/MacOS/osir_client"
@@ -75,14 +71,15 @@ if preflight:
 else:
     files = Path(candidate_dir).resolve()
     manifest = json.loads((files / f"manifest-{arch}.json").read_text())
-    assert (manifest["version"], manifest["channel"], manifest["target"]) == ("0.1.17", "prod", target)
+    assert (manifest["version"], manifest["channel"], manifest["target"]) == ("0.1.18", "prod", target)
     provenance = manifest["sourceProvenance"]
-    assert provenance["git"]["head"] == "249d44186d74ad62367ff9024dc3e3e7a12836d7"
-    assert provenance["sourceSha256"] == "166613aa026198fcf5c89cbb32b118def91d281a80466852ae209197fedcc21e"
+    assert provenance["git"]["head"] == source_head
+    assert provenance["sourceSha256"] == source_sha
     assert provenance["verifiedAtEnd"] is True
     expected_archive = manifest["updaterArtifact"]
-    assert expected_archive["name"] == f"OSIR-Client-prod-0.1.17-{target}.app.tar.gz"
+    assert expected_archive["name"] == f"OSIR-Client-prod-0.1.18-{target}.app.tar.gz"
     candidate = files / expected_archive["name"]
+    assert candidate.stat().st_size == expected_archive["bytes"]
     assert hash_of(candidate) == expected_archive["sha256"]
     signature = candidate.with_name(candidate.name + ".sig").read_text().strip()
     expected_exe = manifest["mainExecutableArtifact"]["sha256"]
@@ -155,7 +152,7 @@ try:
             time.sleep(1)
         else:
             raise AssertionError(
-                f"The 0.1.16 baseline did not initialize schema 31 and open a window (schema: {schema_version})"
+                f"The {base_version} baseline did not initialize schema 31 and open a window (schema: {schema_version})"
             )
         terminate(baseline)
     database_check("prepare")
@@ -163,9 +160,9 @@ try:
         stage("Checking the public OSIR feed before driving the actual updater")
         feed = json.loads(run("curl", "--fail", "--silent", "--show-error", "--max-time", "35",
                               f"https://{host}/api/v1/osir-client/updater/prod.json", capture_output=True).stdout)
-        assert feed["version"] == "0.1.17"
+        assert feed["version"] == "0.1.18"
         assert feed["platforms"][platform]["signature"] == signature
-        assert feed["platforms"][platform]["url"] == f"https://{host}/api/v1/osir-client/download/prod-0.1.17/{platform}/updater"
+        assert feed["platforms"][platform]["url"] == f"https://{host}/api/v1/osir-client/download/prod-0.1.18/{platform}/updater"
     else:
         stage("Trusting the isolated test feed's certificate")
         run("sudo", "-n", "security", "add-trusted-cert", "-d", "-r", "trustRoot", "-k", keychain, ca)
@@ -189,7 +186,7 @@ try:
                  f"https://{host}/api/v1/osir-client/updater/prod.json"],
                 capture_output=True,
             )
-            if response.returncode == 0 and json.loads(response.stdout)["version"] == "0.1.17":
+            if response.returncode == 0 and json.loads(response.stdout)["version"] == "0.1.18":
                 break
             time.sleep(1)
         else:
@@ -223,11 +220,13 @@ try:
         if not public:
             assert "candidate fully sent" in (out / "feed.log").read_text()
         with (app / "Contents/Info.plist").open("rb") as plist:
-            assert plistlib.load(plist)["CFBundleShortVersionString"] == "0.1.17"
+            assert plistlib.load(plist)["CFBundleShortVersionString"] == "0.1.18"
         run("codesign", "--verify", "--deep", "--strict", app)
         database_check("verify")
         (out / "updated-window.json").write_text(json.dumps(result, indent=2))
-        report.update(toVersion="0.1.17", newPid=new_pid, installedExecutableSha256=expected_exe,
+        report.update(toVersion="0.1.18", newPid=new_pid, installedExecutableSha256=expected_exe,
+                      sourceHead=source_head, sourceSha256=source_sha,
+                      baselineSha256=baseline_artifact["sha256"], fixtureDataVerified=True,
                       updaterSha256=hash_of(candidate), automaticRestart=True,
                       sourceDatabaseBackupVerified=scenario == "schema31")
     run("screencapture", "-x", out / "window.png")

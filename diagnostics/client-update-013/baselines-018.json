@@ -1,0 +1,44 @@
+{
+  "ordinary": {
+    "release": "prod-0.1.17",
+    "version": "0.1.17",
+    "artifacts": {
+      "darwin-aarch64": {
+        "name": "OSIR-Client-prod-0.1.17-aarch64-apple-darwin.app.tar.gz",
+        "bytes": 20162638,
+        "sha256": "4f74f1d6e21a6c90aa34497b86a6b2e0ddd81e977a76fda3f135c4976fac2540"
+      },
+      "darwin-x86_64": {
+        "name": "OSIR-Client-prod-0.1.17-x86_64-apple-darwin.app.tar.gz",
+        "bytes": 21275712,
+        "sha256": "141b450279c46c50d7e04f57380fbe5e7ff470d3649a1201e24ca151f0ab138a"
+      },
+      "windows-x86_64": {
+        "name": "OSIR-Client-prod-0.1.17-x86_64-pc-windows-msvc-setup.exe",
+        "bytes": 16159634,
+        "sha256": "8a01b2707314d5edf4dca05b8e551c0444dcddebb86dc5585641eb91f385fb8a"
+      }
+    }
+  },
+  "schema31": {
+    "release": "prod-0.1.12.build.1",
+    "version": "0.1.12+1",
+    "artifacts": {
+      "darwin-aarch64": {
+        "name": "OSIR-Client-prod-0.1.12.build.1-aarch64-apple-darwin.app.tar.gz",
+        "bytes": 20357185,
+        "sha256": "f1691b6aa662f27e87dfd5f0cf1d7628c7799de8e12820127e5db258b081c533"
+      },
+      "darwin-x86_64": {
+        "name": "OSIR-Client-prod-0.1.12.build.1-x86_64-apple-darwin.app.tar.gz",
+        "bytes": 21442747,
+        "sha256": "062c49bd43c06474516f72937e753a8cf00f7cc38e51d157276b85f0576e85ac"
+      },
+      "windows-x86_64": {
+        "name": "OSIR-Client-prod-0.1.12.build.1-x86_64-pc-windows-msvc-setup.exe",
+        "bytes": 16015606,
+        "sha256": "e58a0261b809b5b4c8983a6a35794a1fa3bd50b842473265fcb1c1b57c0f597e"
+      }
+    }
+  }
+}

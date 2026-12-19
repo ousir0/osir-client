@@ -13,12 +13,12 @@ installer = Path(sys.argv[2])
 host = "osirclaw.com"
 platform = os.environ.get("OSIR_ACCEPTANCE_PLATFORM", "windows-x86_64")
 candidate_name = "setup.exe" if platform == "windows-x86_64" else "candidate.app.tar.gz"
-candidate_path = f"/acceptance/0.1.17/{candidate_name}"
+candidate_path = f"/acceptance/0.1.18/{candidate_name}"
 signature = os.environ["UPDATER_SIGNATURE"]
 base64.b64decode(signature, validate=True)
 feed = json.dumps(
     {
-        "version": "0.1.17",
+        "version": "0.1.18",
         "notes": "此版本未经 Apple 公证。首次打开若被 macOS 阻止，请前往“系统设置 → 隐私与安全”，允许打开。\n\n此 Windows 安装包未使用 Authenticode 签名；系统可能提示未知发布者。\n\n修复账户登录状态卡住后，密钥和分组反复刷新失败的问题。需要重新登录时，客户端会提示重新授权。",
         "platforms": {
             platform: {

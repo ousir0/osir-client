@@ -15,7 +15,21 @@ if (-not $IsWindows -or $env:GITHUB_ACTIONS -ne 'true' -or $env:RUNNER_OS -ne 'W
 $root = Join-Path $env:RUNNER_TEMP ('osir-real-update-' + [guid]::NewGuid().ToString('N'))
 $out = Join-Path $env:RUNNER_TEMP 'osir-update-evidence'
 $install = Join-Path $root '应用目录'
-$dbDir = Join-Path ([Environment]::GetFolderPath('UserProfile')) '.osir_client'
+$profilePath = [Environment]::GetFolderPath('UserProfile')
+if (-not $profilePath -or -not $env:USERPROFILE -or
+    [IO.Path]::GetFullPath($profilePath) -ne [IO.Path]::GetFullPath($env:USERPROFILE) -or
+    ((Get-Item -LiteralPath $profilePath -Force).Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+    throw 'The disposable runner must have a verified Windows user profile'
+}
+if ($Scenario -in @('ordinary', 'schema31')) {
+    foreach ($directory in @('.osir_client', '.cc-switch', '.codex', '.claude')) {
+        if (Get-Item -LiteralPath (Join-Path $profilePath $directory) -Force -ErrorAction SilentlyContinue) {
+            throw 'Refusing to put upgrade fixtures in a profile with existing tool data'
+        }
+    }
+    if ($env:CC_SWITCH_TEST_HOME) { throw 'The updater child must use the same default runner profile' }
+}
+$dbDir = Join-Path $profilePath '.osir_client'
 $db = Join-Path $dbDir 'osir_client.db'
 $exe = Join-Path $install 'osir_client.exe'
 $schemaFile = (Resolve-Path $Schema).Path
@@ -32,14 +46,14 @@ $setup = $null
 if (-not $BaselinePreflight) {
     $manifestPath = Join-Path $Candidate 'build-manifest.json'
     $manifest = Get-Content -LiteralPath $manifestPath -Raw | ConvertFrom-Json
-    if ($manifest.version -ne '0.1.17' -or $manifest.channel -ne 'prod' -or
+    if ($manifest.version -ne '0.1.18' -or $manifest.channel -ne 'prod' -or
         $manifest.target -ne 'x86_64-pc-windows-msvc' -or
-        $manifest.sourceProvenance.sourceSha256 -ne '166613aa026198fcf5c89cbb32b118def91d281a80466852ae209197fedcc21e' -or
-        $manifest.sourceProvenance.git.head -ne '249d44186d74ad62367ff9024dc3e3e7a12836d7' -or
+        $manifest.sourceProvenance.sourceSha256 -ne $env:OSIR_SOURCE_SHA256 -or
+        $manifest.sourceProvenance.git.head -ne $env:OSIR_SOURCE_HEAD -or
         $manifest.sourceProvenance.verifiedAtEnd -ne $true -or
         $manifest.installerArtifact.sha256 -ne $env:INSTALLER_SHA256 -or
         $manifest.mainExecutableArtifact.sha256 -ne $env:EXECUTABLE_SHA256 -or
-        $manifest.installerArtifact.name -ne 'OSIR-Client-prod-0.1.17-x86_64-pc-windows-msvc-setup.exe') {
+        $manifest.installerArtifact.name -ne 'OSIR-Client-prod-0.1.18-x86_64-pc-windows-msvc-setup.exe') {
         throw 'Candidate manifest does not match local finalization'
     }
     $setup = (Resolve-Path (Join-Path $Candidate $manifest.installerArtifact.name)).Path
@@ -104,7 +118,7 @@ function Start-TestFeed {
     $serverConfig = Join-Path $root 'server-extensions.cnf'
     "subjectAltName=DNS:osirclaw.com`nextendedKeyUsage=serverAuth`nkeyUsage=digitalSignature,keyEncipherment" |
         Set-Content -LiteralPath $serverConfig -Encoding ascii
-    & $openssl req -x509 -newkey rsa:2048 -sha256 -nodes -days 2 -subj '/CN=OSIR 0.1.17 disposable test CA' -addext 'basicConstraints=critical,CA:TRUE' -addext 'keyUsage=critical,keyCertSign,cRLSign' -keyout $rootKey -out $rootCert
+    & $openssl req -x509 -newkey rsa:2048 -sha256 -nodes -days 2 -subj '/CN=OSIR 0.1.18 disposable test CA' -addext 'basicConstraints=critical,CA:TRUE' -addext 'keyUsage=critical,keyCertSign,cRLSign' -keyout $rootKey -out $rootCert
     if ($LASTEXITCODE -ne 0) { throw 'Could not generate runner CA' }
     & $openssl req -new -newkey rsa:2048 -nodes -subj '/CN=osirclaw.com' -keyout $serverKey -out $serverRequest
     if ($LASTEXITCODE -ne 0) { throw 'Could not generate runner server request' }
@@ -134,7 +148,7 @@ function Start-TestFeed {
         if ($feedProcess.HasExited) { throw 'Loopback feed failed to start' }
         try {
             $feed = Invoke-RestMethod -Uri 'https://osirclaw.com/api/v1/osir-client/updater/prod.json' -NoProxy -TimeoutSec 5
-            if ($feed.version -eq '0.1.17' -and $feed.platforms.'windows-x86_64'.signature -ceq $env:UPDATER_SIGNATURE) { return }
+            if ($feed.version -eq '0.1.18' -and $feed.platforms.'windows-x86_64'.signature -ceq $env:UPDATER_SIGNATURE) { return }
         } catch { $lastFeedError = $_.Exception.Message }
         Start-Sleep -Seconds 1
     }
@@ -169,23 +183,16 @@ try {
         $oldPid = $null
     } else {
         $baseline = Join-Path $root 'baseline.exe'
-        if ($Scenario -eq 'schema31') {
-            $baselineVersion = '0.1.12+1'
-            $baselineRelease = 'prod-0.1.12.build.1'
-            $baselineLength = 16015606
-            $baselineHash = 'e58a0261b809b5b4c8983a6a35794a1fa3bd50b842473265fcb1c1b57c0f597e'
-        } else {
-            $baselineVersion = '0.1.16'
-            $baselineRelease = 'prod-0.1.16'
-            $baselineLength = 16161987
-            $baselineHash = '01a7ddb4f534812e14101770bb42fbf124ef43e0d874a4727d97c42502b17a0b'
-        }
-        $archive = "https://osirvedio.cn-nb1.rains3.com/osir-client/releases/$baselineRelease/OSIR-Client-$baselineRelease-x86_64-pc-windows-msvc-setup.exe"
+        $pins = Get-Content -LiteralPath (Join-Path $PSScriptRoot 'baselines-018.json') -Raw | ConvertFrom-Json
+        $pin = $pins.$Scenario
+        $baselineVersion = $pin.version
+        $baselineArtifact = $pin.artifacts.'windows-x86_64'
+        $archive = "https://osirvedio.cn-nb1.rains3.com/osir-client/releases/$($pin.release)/$($baselineArtifact.name)"
         & curl.exe --fail --max-time 420 --speed-limit 1024 --speed-time 90 --output $baseline $archive
-        if ($LASTEXITCODE -ne 0 -or (Get-Item $baseline).Length -ne $baselineLength) {
+        if ($LASTEXITCODE -ne 0 -or (Get-Item $baseline).Length -ne $baselineArtifact.bytes) {
             throw 'Could not download exact production baseline'
         }
-        Assert-Hash $baseline $baselineHash
+        Assert-Hash $baseline $baselineArtifact.sha256
         Install-App $baseline
         if ($Scenario -eq 'ordinary') {
             $baselineApp = Start-Process $exe -PassThru
@@ -201,8 +208,8 @@ try {
         if ($usePublicFeed) {
             $feed = Invoke-RestMethod -Uri 'https://osirclaw.com/api/v1/osir-client/updater/prod.json' -TimeoutSec 45
             $platform = $feed.platforms.'windows-x86_64'
-            if ($feed.version -ne '0.1.17' -or $platform.signature -cne $env:UPDATER_SIGNATURE -or
-                $platform.url -cne 'https://osirclaw.com/api/v1/osir-client/download/prod-0.1.17/windows-x86_64/updater') {
+            if ($feed.version -ne '0.1.18' -or $platform.signature -cne $env:UPDATER_SIGNATURE -or
+                $platform.url -cne 'https://osirclaw.com/api/v1/osir-client/download/prod-0.1.18/windows-x86_64/updater') {
                 throw 'Public production feed does not match candidate'
             }
         } else {
@@ -228,7 +235,7 @@ try {
         }
     }
     Assert-Hash $exe $env:EXECUTABLE_SHA256
-    Check-Window verify '0.1.17'
+    Check-Window verify '0.1.18'
     $next.Refresh()
     if ($next.MainWindowHandle -eq 0 -or $next.MainWindowTitle -ne 'OSIR Client') {
         throw 'The installed application did not show a native OSIR Client window'
@@ -238,7 +245,7 @@ try {
     if ($Scenario -eq 'codex') {
         $before = @(Get-AppxPackage -Name 'OpenAI.Codex' -ErrorAction Stop)
         if ($before.Count -ne 0) { throw 'Preinstalled Codex is not a clean fixture' }
-        try { Check-Window codex-install '0.1.17' }
+        try { Check-Window codex-install '0.1.18' }
         catch {
             Get-WinEvent -LogName Microsoft-Windows-AppXDeploymentServer/Operational -MaxEvents 20 -ErrorAction SilentlyContinue |
                 Where-Object { $_.Level -le 3 } |
@@ -255,14 +262,19 @@ try {
             ConvertTo-Json | Set-Content (Join-Path $out 'registered.json') -Encoding utf8NoBOM
         Stop-App
         $next = Start-Process $exe -PassThru
-        Check-Window codex-recheck '0.1.17'
+        Check-Window codex-recheck '0.1.18'
         Check-Database verify
     }
     @{
         passed = $true
+        platform = 'windows-x86_64'
+        sourceHead = $env:OSIR_SOURCE_HEAD
+        sourceSha256 = $env:OSIR_SOURCE_SHA256
+        baselineSha256 = if ($oldPid) { $baselineArtifact.sha256 } else { $null }
+        fixtureDataVerified = [bool]$oldPid
         scenario = $Scenario
         fromVersion = if ($oldPid) { $baselineVersion } else { $null }
-        toVersion = '0.1.17'
+        toVersion = '0.1.18'
         oldPid = $oldPid
         newPid = $next.Id
         installerSha256 = $env:INSTALLER_SHA256

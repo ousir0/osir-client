@@ -1,4 +1,4 @@
-name: OSIR 0.1.17 native update acceptance
+name: OSIR 0.1.18 native update acceptance
 on:
   workflow_dispatch:
     inputs:
@@ -27,6 +27,14 @@ on:
         description: Verify the baseline update screens with a local test feed without clicking install
         default: false
         type: boolean
+      source_head:
+        description: Exact frozen build commit
+        required: true
+        type: string
+      source_sha256:
+        description: Frozen source SHA-256
+        required: true
+        type: string
       windows_run:
         description: Original Windows build run
         required: true
@@ -52,6 +60,8 @@ permissions:
   actions: read
 env:
   OSIR_PUBLIC_FEED: ${{ inputs.public_feed }}
+  OSIR_SOURCE_HEAD: ${{ inputs.source_head }}
+  OSIR_SOURCE_SHA256: ${{ inputs.source_sha256 }}
 jobs:
   windows:
     if: ${{ !inputs.macos_only }}
@@ -82,18 +92,21 @@ jobs:
           ORIGINAL_RUN: ${{ inputs.windows_run }}
           ORIGINAL_ARTIFACT: ${{ inputs.windows_artifact }}
         run: |
-          if ($env:ORIGINAL_RUN -notmatch '^[0-9]+$' -or $env:ORIGINAL_ARTIFACT -notmatch '^osir-ci-0\.1\.17-prod-windows-x64-[0-9]+-[0-9]+$') { throw 'Invalid artifact identity' }
+          if ($env:OSIR_SOURCE_HEAD -cnotmatch '^[a-f0-9]{40}$' -or $env:OSIR_SOURCE_SHA256 -cnotmatch '^[a-f0-9]{64}$') { throw 'Invalid frozen source identity' }
+          if ($env:ORIGINAL_RUN -cnotmatch '^[1-9][0-9]*$' -or $env:ORIGINAL_ARTIFACT -cnotmatch '^osir-ci-0\.1\.18-prod-windows-x64-([1-9][0-9]*)-([1-9][0-9]*)$') { throw 'Invalid artifact identity' }
+          $artifactRun = $Matches[1]
+          $attempt = [int]$Matches[2]
+          if ($artifactRun -cne $env:ORIGINAL_RUN) { throw 'Artifact belongs to a different build' }
           $run = gh api "repos/$env:GITHUB_REPOSITORY/actions/runs/$env:ORIGINAL_RUN" | ConvertFrom-Json
-          if ($LASTEXITCODE -ne 0 -or $run.head_sha -ne '249d44186d74ad62367ff9024dc3e3e7a12836d7' -or $run.event -ne 'workflow_dispatch' -or $run.head_branch -ne 'codex/release-build') { throw 'Unexpected build provenance' }
-          if ($run.id -ne 50369784131 -or $env:ORIGINAL_ARTIFACT -cne 'osir-ci-0.1.17-prod-windows-x64-50369784131-1') { throw 'Unexpected original Windows artifact' }
-          $jobs = gh api "repos/$env:GITHUB_REPOSITORY/actions/runs/50369784131/attempts/1/jobs" | ConvertFrom-Json
-          if ($LASTEXITCODE -ne 0 -or @($jobs.jobs | Where-Object { $_.id -eq 155393814458 -and $_.name -eq 'Windows x64 NSIS and packaged lifecycle' -and $_.run_attempt -eq 1 -and $_.conclusion -eq 'success' -and $_.head_sha -eq $run.head_sha }).Count -ne 1) { throw 'Original Windows build was not successful' }
-          $artifacts = gh api "repos/$env:GITHUB_REPOSITORY/actions/runs/50369784131/artifacts" | ConvertFrom-Json
-          $matching = @($artifacts.artifacts | Where-Object { $_.workflow_run.id -eq 50369784131 -and $_.workflow_run.head_sha -eq $run.head_sha -and !$_.expired -and $_.name -ceq $env:ORIGINAL_ARTIFACT })
+          if ($LASTEXITCODE -ne 0 -or $run.head_sha -cne $env:OSIR_SOURCE_HEAD -or $run.event -ne 'workflow_dispatch' -or $run.head_branch -ne 'codex/release-build' -or $run.path -ne '.github/workflows/osir-windows-release.yml' -or $run.run_attempt -lt $attempt) { throw 'Unexpected build provenance' }
+          $jobs = gh api "repos/$env:GITHUB_REPOSITORY/actions/runs/$env:ORIGINAL_RUN/attempts/$attempt/jobs" | ConvertFrom-Json
+          if ($LASTEXITCODE -ne 0 -or @($jobs.jobs | Where-Object { $_.run_id -eq $run.id -and $_.name -eq 'Windows x64 NSIS and packaged lifecycle' -and $_.run_attempt -eq $attempt -and $_.conclusion -eq 'success' -and $_.head_sha -ceq $run.head_sha }).Count -ne 1) { throw 'Original Windows build was not successful' }
+          $artifacts = gh api "repos/$env:GITHUB_REPOSITORY/actions/runs/$env:ORIGINAL_RUN/artifacts" | ConvertFrom-Json
+          $matching = @($artifacts.artifacts | Where-Object { $_.workflow_run.id -eq $run.id -and $_.workflow_run.head_sha -ceq $run.head_sha -and !$_.expired -and $_.name -ceq $env:ORIGINAL_ARTIFACT })
           if ($LASTEXITCODE -ne 0 -or $matching.Count -ne 1 -or $matching[0].digest -cnotmatch '^sha256:[a-f0-9]{64}$') { throw 'Unexpected installer archive identity' }
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
         with:
-          ref: 249d44186d74ad62367ff9024dc3e3e7a12836d7
+          ref: ${{ inputs.source_head }}
           persist-credentials: false
           sparse-checkout: src-tauri/src/database/upstream_v31_schema.sql
           sparse-checkout-cone-mode: false
@@ -127,7 +140,7 @@ jobs:
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         if: always()
         with:
-          name: osir-${{ inputs.baseline_preflight_only && 'baseline-preflight' || 'update' }}-017-${{ matrix.scenario }}-${{ github.run_id }}-${{ github.run_attempt }}
+          name: osir-${{ inputs.baseline_preflight_only && 'baseline-preflight' || 'update' }}-018-${{ matrix.scenario }}-${{ github.run_id }}-${{ github.run_attempt }}
           path: ${{ runner.temp }}/osir-update-evidence
           if-no-files-found: warn
           retention-days: 14
@@ -150,7 +163,7 @@ jobs:
           path: harness
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
         with:
-          ref: 249d44186d74ad62367ff9024dc3e3e7a12836d7
+          ref: ${{ inputs.source_head }}
           persist-credentials: false
           sparse-checkout: src-tauri/src/database/upstream_v31_schema.sql
           sparse-checkout-cone-mode: false
@@ -162,9 +175,10 @@ jobs:
           DRAFT_TAG: ${{ inputs.macos_draft_tag }}
           ARCH: ${{ matrix.arch }}
         run: |
-          [[ "$DRAFT_TAG" =~ ^ci-osir-updater-017-249d441-[0-9]+$ ]]
-          [[ "$(gh release view "$DRAFT_TAG" -R "$GITHUB_REPOSITORY" --json isDraft,targetCommitish --jq '[.isDraft,.targetCommitish]|@tsv')" == $'true\t249d44186d74ad62367ff9024dc3e3e7a12836d7' ]]
-          name="OSIR-Client-prod-0.1.17-$ARCH-apple-darwin.app.tar.gz"
+          [[ "$OSIR_SOURCE_HEAD" =~ ^[a-f0-9]{40}$ && "$OSIR_SOURCE_SHA256" =~ ^[a-f0-9]{64}$ ]]
+          [[ "$DRAFT_TAG" =~ ^ci-osir-updater-018-${OSIR_SOURCE_HEAD:0:7}-[0-9]+$ ]]
+          [[ "$(gh release view "$DRAFT_TAG" -R "$GITHUB_REPOSITORY" --json isDraft,targetCommitish --jq '[.isDraft,.targetCommitish]|@tsv')" == $'true\t'"$OSIR_SOURCE_HEAD" ]]
+          name="OSIR-Client-prod-0.1.18-$ARCH-apple-darwin.app.tar.gz"
           mkdir candidate
           gh release download "$DRAFT_TAG" -R "$GITHUB_REPOSITORY" -D candidate \
             -p "$name" -p "$name.sig" -p "manifest-$ARCH.json"
@@ -181,7 +195,7 @@ jobs:
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         if: always()
         with:
-          name: osir-${{ inputs.baseline_preflight_only && 'baseline-preflight' || 'update' }}-017-mac-${{ matrix.arch }}-${{ matrix.scenario }}-${{ github.run_id }}-${{ github.run_attempt }}
+          name: osir-${{ inputs.baseline_preflight_only && 'baseline-preflight' || 'update' }}-018-mac-${{ matrix.arch }}-${{ matrix.scenario }}-${{ github.run_id }}-${{ github.run_attempt }}
           path: ${{ runner.temp }}/osir-update-evidence
           if-no-files-found: warn
           retention-days: 14
