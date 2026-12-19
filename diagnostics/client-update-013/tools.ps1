@@ -5,7 +5,11 @@ function Initialize-ToolEnvironment {
     $script:environmentKeys = [System.Collections.Generic.List[object]]::new()
     $script:geminiManaged = Join-Path $env:LOCALAPPDATA 'OSIR/cli/gemini-node24'
     $script:claudeNative = Join-Path $env:USERPROFILE '.local/bin/claude.exe'
-    foreach ($entry in @($geminiManaged, $claudeNative, (Join-Path $env:APPDATA 'npm/gemini.cmd'), (Join-Path $env:APPDATA 'npm/claude.cmd'))) {
+    $cliRoot = Join-Path $env:LOCALAPPDATA 'OSIR/cli'
+    foreach ($entry in @($geminiManaged, $claudeNative,
+        (Join-Path $cliRoot 'opencode-node24'), (Join-Path $cliRoot 'dsh-node24'),
+        (Join-Path $cliRoot 'claude-native'), (Join-Path $env:APPDATA 'npm/gemini.cmd'),
+        (Join-Path $env:APPDATA 'npm/claude.cmd'))) {
         if (Test-Path $entry) { throw "Runner already contains a CLI installation or npm home" }
     }
     $git = (Get-Command git.exe).Source
@@ -24,6 +28,7 @@ function Initialize-ToolEnvironment {
     $script:npmHome = Join-Path $root 'npm'
     $env:npm_config_prefix = $npmHome
     $cliPath = "$script:npmHome;$systemPath"
+    $script:baselineNode = $null
     if ($Scenario -ne 'fresh') {
         if ($Scenario -eq 'old-node') {
             $version = '18.20.8'
@@ -57,6 +62,7 @@ function Initialize-ToolEnvironment {
     } else {
         $resolvedVersion = & node.exe --version
         if ($LASTEXITCODE -ne 0 -or $resolvedVersion -ne "v$version") { throw 'Runner resolved an unexpected Node runtime' }
+        $script:baselineNode = $resolvedVersion
         if ($Scenario -eq 'old-node') {
             # Install a real npm copy that Node 18 cannot run, as after a broken upgrade.
             & (Join-Path $systemNode 'npm.cmd') install --global --no-audit --no-fund '@google/gemini-cli@0.73.0'
@@ -90,35 +96,6 @@ function Confirm-ToolLifecycle {
         Write-Host "Gemini private entry present: $(Test-Path $env:OSIR_TEST_GEMINI_MANAGED)"
         Write-Host "Claude native entry present: $(Test-Path $claudeNative)"
         Write-Host "Git Bash explicit setting present: $([bool]$env:CLAUDE_CODE_GIT_BASH_PATH)"
-        $legacyPowerShell = Join-Path $env:WINDIR 'System32/WindowsPowerShell/v1.0/powershell.exe'
-        $installer = Join-Path $root 'claude-official-install.ps1'
-        try {
-            Invoke-WebRequest -Uri 'https://claude.ai/install.ps1' -OutFile $installer
-            $info = [Diagnostics.ProcessStartInfo]::new($legacyPowerShell)
-            $info.UseShellExecute = $false
-            $info.RedirectStandardOutput = $true
-            $info.RedirectStandardError = $true
-            foreach ($argument in @('-NoProfile','-NonInteractive','-ExecutionPolicy','Bypass','-File',$installer)) {
-                $info.ArgumentList.Add($argument)
-            }
-            $probe = [Diagnostics.Process]::Start($info)
-            try {
-                $stdout = $probe.StandardOutput.ReadToEndAsync()
-                $stderr = $probe.StandardError.ReadToEndAsync()
-                if ($probe.WaitForExit(120000)) {
-                    Write-Host "Independent official installer exit code: $($probe.ExitCode)"
-                    foreach ($stream in @($stdout.Result,$stderr.Result)) {
-                        ($stream -split '\r?\n' | Where-Object { $_ -match 'failed|error|security|Git Bash|install|HTTP|TLS|SSL|cannot' } |
-                            Select-Object -First 16) | ForEach-Object { Write-Host $_.Substring(0,[Math]::Min(240,$_.Length)) }
-                    }
-                } else {
-                    $probe.Kill($true)
-                    Write-Host 'Independent official installer timed out'
-                }
-            } finally { $probe.Dispose() }
-        } catch {
-            Write-Host "Independent official installer probe failed: $($_.Exception.GetType().Name)"
-        }
         throw
     }
     $result = Get-Content -LiteralPath (Join-Path $out 'tool-versions.json') -Raw | ConvertFrom-Json
@@ -135,11 +112,14 @@ function Confirm-ToolLifecycle {
     if ($LASTEXITCODE -ne 0 -or (($geminiReported | Out-String) -notmatch [regex]::Escape($result.gemini))) {
         throw 'Gemini failed the independent version check'
     }
+    $entries = [ordered]@{ gemini = $geminiEntry; claude = $claudeNative }
     if ($Scenario -eq 'fresh') {
         foreach ($cliName in @('opencode','dsh')) {
             $private = Join-Path $env:LOCALAPPDATA "OSIR/cli/$cliName-node24"
             if ((& (Join-Path $private 'node.exe') --version) -ne 'v24.24.0') { throw "Expected private Node for $cliName" }
-            $reported = & (Join-Path $private "$cliName.cmd") --version
+            $entry = Join-Path $private "$cliName.cmd"
+            $entries[$cliName] = $entry
+            $reported = & $entry --version
             if ($LASTEXITCODE -ne 0 -or (($reported | Out-String) -notmatch [regex]::Escape($result.$cliName))) {
                 throw "Failed independent CLI check for $cliName"
             }
@@ -150,6 +130,7 @@ function Confirm-ToolLifecycle {
         throw 'Claude Code failed the independent version check'
     }
 
+    $shadowVersions = $null
     # New OSIR processes must resolve the repaired installations even when a broken
     # launcher already occupies the first position on the user PATH.
     if ($Scenario -eq 'fresh') {
@@ -158,7 +139,22 @@ function Confirm-ToolLifecycle {
         '@exit /b 17' | Set-Content -Encoding ascii (Join-Path $shadow.FullName 'gemini.cmd')
         '@exit /b 18' | Set-Content -Encoding ascii (Join-Path $shadow.FullName 'claude.cmd')
         $env:Path = "$($shadow.FullName);$env:Path"
+        foreach ($name in @('gemini', 'claude')) {
+            $launcher = Get-Command "$name.cmd"
+            if ($launcher.Source -ne (Join-Path $shadow.FullName "$name.cmd")) {
+                throw "The shadow case did not put the broken $name launcher first"
+            }
+        }
         $script:next = Start-Process $exe -PassThru
         Check-Window shadow '0.1.18'
+        $shadowVersions = Get-Content -LiteralPath (Join-Path $out 'tool-shadow-versions.json') -Raw | ConvertFrom-Json
     }
+    @{
+        passed = $true
+        scenario = $Scenario
+        baselineNode = $baselineNode
+        versions = $result
+        entries = $entries
+        shadowVersions = $shadowVersions
+    } | ConvertTo-Json -Depth 4 | Set-Content -LiteralPath (Join-Path $out 'cli-acceptance.json') -Encoding utf8NoBOM
 }

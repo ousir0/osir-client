@@ -9,7 +9,7 @@ Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 $usePublicFeed = $env:OSIR_PUBLIC_FEED -eq 'true'
 if ($usePublicFeed -and ($BaselinePreflight -or $Scenario -notin @('ordinary','schema31'))) { throw 'Public update verification requires a production baseline' }
-if (-not $IsWindows -or $env:GITHUB_ACTIONS -ne 'true' -or $env:RUNNER_OS -ne 'Windows' -or -not $env:RUNNER_TEMP) {
+if (-not $IsWindows -or $env:GITHUB_ACTIONS -ne 'true' -or $env:RUNNER_ENVIRONMENT -ne 'github-hosted' -or $env:RUNNER_OS -ne 'Windows' -or -not $env:RUNNER_TEMP) {
     throw 'A disposable GitHub-hosted Windows runner is required'
 }
 $root = Join-Path $env:RUNNER_TEMP ('osir-real-update-' + [guid]::NewGuid().ToString('N'))
