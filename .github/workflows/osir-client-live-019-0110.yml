@@ -27,7 +27,7 @@ jobs:
           New-Item -ItemType Directory -Path $runtime,$prefix | Out-Null
           $npm = Join-Path $runtime 'npm.cmd'
           $script = Join-Path $root 'update.bat'
-          $node = (Get-Command node.exe -CommandType Application).Source
+          $node = (node -p process.execPath)
           Set-Content -LiteralPath (Join-Path $runtime 'argv.cjs') -Value 'process.stdout.write(JSON.stringify(process.argv.slice(2)));'
           Set-Content -LiteralPath $npm -Value ('@echo off' + "`r`n" + '"' + $node + '" "%~dp0argv.cjs" %*') -Encoding utf8NoBOM
           Set-Content -LiteralPath $script -Value ('@chcp 65001>nul' + "`r`n" + '@echo off' + "`r`n" + 'call "' + $npm + '" i -g --prefix "' + $prefix + '" @openai/codex@latest --include=optional') -Encoding utf8NoBOM
