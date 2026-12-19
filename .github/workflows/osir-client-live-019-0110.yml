@@ -1,201 +1,98 @@
-name: OSIR 0.1.18 native update acceptance
+name: OSIR frozen source Windows filesystem diagnostic
 on:
   workflow_dispatch:
     inputs:
-      public_feed:
-        description: Drive the actual public production update endpoint after publication
-        default: false
-        type: boolean
-      macos_only:
-        description: Run the two macOS native update matrices instead of Windows
-        default: false
-        type: boolean
-      macos_draft_tag:
-        description: Unpublished draft containing the locally finalized Mac updater bytes
-        required: false
-        type: string
-      macos_arch:
-        description: Optionally test one macOS candidate architecture
-        default: both
-        type: choice
-        options: [both, aarch64, x86_64]
-      windows_scenario:
-        description: Optionally rerun one named Windows scenario
-        required: false
-        type: string
-      baseline_preflight_only:
-        description: Verify the baseline update screens with a local test feed without clicking install
-        default: false
-        type: boolean
       source_head:
-        description: Exact frozen build commit
         required: true
         type: string
       source_sha256:
-        description: Frozen source SHA-256
         required: true
         type: string
-      windows_run:
-        description: Original Windows build run
-        required: true
-        type: string
-      windows_artifact:
-        description: Exact artifact name from the original run
-        required: true
-        type: string
-      windows_sha256:
-        description: Windows installer SHA-256 from local finalization
-        required: true
-        type: string
-      windows_exe_sha256:
-        description: Main executable SHA-256 from local finalization
-        required: true
-        type: string
-      windows_signature:
-        description: Public Tauri signature from local finalization
-        required: true
-        type: string
+
 permissions:
   contents: read
-  actions: read
-env:
-  OSIR_PUBLIC_FEED: ${{ inputs.public_feed }}
-  OSIR_SOURCE_HEAD: ${{ inputs.source_head }}
-  OSIR_SOURCE_SHA256: ${{ inputs.source_sha256 }}
+
 jobs:
-  windows:
-    if: ${{ !inputs.macos_only }}
-    runs-on: ${{ (matrix.scenario == 'codex' || matrix.scenario == 'msix-compare') && 'windows-2025' || 'windows-2022' }}
-    timeout-minutes: 70
+  compare:
+    name: Frozen source stat comparison on ${{ matrix.runner }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 10
     strategy:
       fail-fast: false
       matrix:
-        scenario: ${{ fromJSON(inputs.windows_scenario && format('[{0}]', toJSON(inputs.windows_scenario)) || '["ordinary","schema31"]') }}
-    defaults:
-      run:
-        shell: pwsh
+        runner: [windows-2025, windows-2022]
+    env:
+      OSIR_SOURCE_HEAD: ${{ inputs.source_head }}
+      OSIR_SOURCE_SHA256: ${{ inputs.source_sha256 }}
     steps:
-      - run: git config --global core.autocrlf false
+      - name: Preserve LF
+        run: |
+          git config --global core.autocrlf false
+          git config --global core.eol lf
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
         with:
+          ref: ${{ inputs.source_head }}
           persist-credentials: false
-          sparse-checkout: diagnostics/client-update-013
-          path: harness
       - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38
         with:
-          node-version: '22'
+          node-version-file: .node-version
           package-manager-cache: false
-      - name: Bind the package to the original frozen build
-        if: ${{ !inputs.baseline_preflight_only }}
-        env:
-          GH_TOKEN: ${{ github.token }}
-          ORIGINAL_RUN: ${{ inputs.windows_run }}
-          ORIGINAL_ARTIFACT: ${{ inputs.windows_artifact }}
+      - name: Compare descriptor and path metadata and run the unchanged gate
+        shell: pwsh
         run: |
-          if ($env:OSIR_SOURCE_HEAD -cnotmatch '^[a-f0-9]{40}$' -or $env:OSIR_SOURCE_SHA256 -cnotmatch '^[a-f0-9]{64}$') { throw 'Invalid frozen source identity' }
-          if ($env:ORIGINAL_RUN -cnotmatch '^[1-9][0-9]*$' -or $env:ORIGINAL_ARTIFACT -cnotmatch '^osir-ci-0\.1\.18-prod-windows-x64-([1-9][0-9]*)-([1-9][0-9]*)$') { throw 'Invalid artifact identity' }
-          $artifactRun = $Matches[1]
-          $attempt = [int]$Matches[2]
-          if ($artifactRun -cne $env:ORIGINAL_RUN) { throw 'Artifact belongs to a different build' }
-          $run = gh api "repos/$env:GITHUB_REPOSITORY/actions/runs/$env:ORIGINAL_RUN" | ConvertFrom-Json
-          if ($LASTEXITCODE -ne 0 -or $run.head_sha -cne $env:OSIR_SOURCE_HEAD -or $run.event -ne 'workflow_dispatch' -or $run.head_branch -ne 'codex/release-build' -or $run.path -ne '.github/workflows/osir-windows-release.yml' -or $run.run_attempt -lt $attempt) { throw 'Unexpected build provenance' }
-          $jobs = gh api "repos/$env:GITHUB_REPOSITORY/actions/runs/$env:ORIGINAL_RUN/attempts/$attempt/jobs" | ConvertFrom-Json
-          if ($LASTEXITCODE -ne 0 -or @($jobs.jobs | Where-Object { $_.run_id -eq $run.id -and $_.name -eq 'Windows x64 NSIS and packaged lifecycle' -and $_.run_attempt -eq $attempt -and $_.conclusion -eq 'success' -and $_.head_sha -ceq $run.head_sha }).Count -ne 1) { throw 'Original Windows build was not successful' }
-          $artifacts = gh api "repos/$env:GITHUB_REPOSITORY/actions/runs/$env:ORIGINAL_RUN/artifacts" | ConvertFrom-Json
-          $matching = @($artifacts.artifacts | Where-Object { $_.workflow_run.id -eq $run.id -and $_.workflow_run.head_sha -ceq $run.head_sha -and !$_.expired -and $_.name -ceq $env:ORIGINAL_ARTIFACT })
-          if ($LASTEXITCODE -ne 0 -or $matching.Count -ne 1 -or $matching[0].digest -cnotmatch '^sha256:[a-f0-9]{64}$') { throw 'Unexpected installer archive identity' }
-      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
-        with:
-          ref: ${{ inputs.source_head }}
-          persist-credentials: false
-          sparse-checkout: src-tauri/src/database/upstream_v31_schema.sql
-          sparse-checkout-cone-mode: false
-          path: frozen
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
-        if: ${{ !inputs.baseline_preflight_only }}
-        with:
-          name: ${{ inputs.windows_artifact }}
-          github-token: ${{ github.token }}
-          run-id: ${{ inputs.windows_run }}
-          path: candidate
-      - name: Drive the shipped Windows installer and update UI
-        env:
-          INSTALLER_SHA256: ${{ inputs.windows_sha256 }}
-          EXECUTABLE_SHA256: ${{ inputs.windows_exe_sha256 }}
-          UPDATER_SIGNATURE: ${{ inputs.windows_signature }}
-          ORIGINAL_RUN: ${{ inputs.windows_run }}
-          TEST_SCENARIO: ${{ matrix.scenario }}
-          BASELINE_PREFLIGHT_ONLY: ${{ inputs.baseline_preflight_only }}
-        run: |
-          if ($env:BASELINE_PREFLIGHT_ONLY -eq 'true' -and $env:TEST_SCENARIO -eq 'healthy-node') {
-            & ./harness/diagnostics/client-update-013/claude-preflight.ps1
-            exit
+          if ((git rev-parse HEAD) -ne $env:OSIR_SOURCE_HEAD) { throw 'Wrong checkout commit' }
+          $copy = Join-Path $env:SystemDrive "osir-hash-diag-$env:GITHUB_RUN_ID-$env:GITHUB_RUN_ATTEMPT"
+          git worktree add --detach $copy $env:OSIR_SOURCE_HEAD
+          if ($LASTEXITCODE -ne 0) { throw 'Cannot stage frozen checkout on the system volume' }
+          $probe = Join-Path $env:RUNNER_TEMP 'osir-frozen-hash-stat.cjs'
+          @'
+          const fs = require('node:fs');
+          const cp = require('node:child_process');
+          const fields = ['dev', 'ino', 'mode', 'size', 'mtimeNs', 'ctimeNs'];
+          const files = cp.execFileSync('git', ['ls-files', '-z'], {encoding:'utf8'}).split('\0').filter(Boolean);
+          const counts = {before: {}, after: {}};
+          const samples = [];
+          function compare(phase, path, left, right) {
+            const differences = {};
+            for (const field of fields) {
+              if (left[field] === right[field]) continue;
+              counts[phase][field] = (counts[phase][field] || 0) + 1;
+              differences[field] = [String(left[field]), String(right[field])];
+            }
+            if (Object.keys(differences).length && samples.length < 8)
+              samples.push({phase, path, differences});
           }
-          if ($env:TEST_SCENARIO -eq 'msix-compare') {
-            if ($env:OSIR_PUBLIC_FEED -eq 'true' -or $env:BASELINE_PREFLIGHT_ONLY -eq 'true') { throw 'Candidate checks only' }
-            & powershell.exe -NoLogo -NonInteractive -NoProfile -File './harness/diagnostics/client-update-013/codex-msix-compare.ps1'
-            exit $LASTEXITCODE
+          const buffer = Buffer.alloc(65536);
+          for (const path of files) {
+            const stat = fs.lstatSync(path, {bigint:true});
+            const fd = fs.openSync(path, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW | fs.constants.O_NONBLOCK);
+            try {
+              const before = fs.fstatSync(fd, {bigint:true});
+              compare('before', path, stat, before);
+              while (fs.readSync(fd, buffer, 0, buffer.length, null)) {}
+              compare('after', path, before, fs.fstatSync(fd, {bigint:true}));
+            } finally {
+              fs.closeSync(fd);
+            }
           }
-          & ./harness/diagnostics/client-update-013/windows.ps1 -Scenario $env:TEST_SCENARIO -Candidate ./candidate -Schema ./frozen/src-tauri/src/database/upstream_v31_schema.sql -OriginalRun $env:ORIGINAL_RUN -BaselinePreflight:($env:BASELINE_PREFLIGHT_ONLY -eq 'true')
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
-        if: always()
-        with:
-          name: osir-${{ inputs.baseline_preflight_only && 'baseline-preflight' || 'update' }}-018-${{ matrix.scenario }}-${{ github.run_id }}-${{ github.run_attempt }}
-          path: ${{ runner.temp }}/osir-update-evidence
-          if-no-files-found: warn
-          retention-days: 14
-  macos:
-    if: ${{ inputs.macos_only }}
-    runs-on: ${{ matrix.arch == 'aarch64' && 'macos-15' || 'macos-15-intel' }}
-    timeout-minutes: 25
-    permissions:
-      contents: write
-    strategy:
-      fail-fast: false
-      matrix:
-        scenario: [ordinary, schema31]
-        arch: ${{ fromJSON(inputs.macos_arch == 'aarch64' && '["aarch64"]' || inputs.macos_arch == 'x86_64' && '["x86_64"]' || '["aarch64","x86_64"]') }}
-    steps:
-      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
-        with:
-          persist-credentials: false
-          sparse-checkout: diagnostics/client-update-013
-          path: harness
-      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
-        with:
-          ref: ${{ inputs.source_head }}
-          persist-credentials: false
-          sparse-checkout: src-tauri/src/database/upstream_v31_schema.sql
-          sparse-checkout-cone-mode: false
-          path: frozen
-      - name: Retrieve the exact locally signed Mac updater
-        if: ${{ !inputs.baseline_preflight_only }}
-        env:
-          GH_TOKEN: ${{ github.token }}
-          DRAFT_TAG: ${{ inputs.macos_draft_tag }}
-          ARCH: ${{ matrix.arch }}
-        run: |
-          [[ "$OSIR_SOURCE_HEAD" =~ ^[a-f0-9]{40}$ && "$OSIR_SOURCE_SHA256" =~ ^[a-f0-9]{64}$ ]]
-          [[ "$DRAFT_TAG" =~ ^ci-osir-updater-018-${OSIR_SOURCE_HEAD:0:7}-[0-9]+$ ]]
-          [[ "$(gh release view "$DRAFT_TAG" -R "$GITHUB_REPOSITORY" --json isDraft,targetCommitish --jq '[.isDraft,.targetCommitish]|@tsv')" == $'true\t'"$OSIR_SOURCE_HEAD" ]]
-          name="OSIR-Client-prod-0.1.18-$ARCH-apple-darwin.app.tar.gz"
-          mkdir candidate
-          gh release download "$DRAFT_TAG" -R "$GITHUB_REPOSITORY" -D candidate \
-            -p "$name" -p "$name.sig" -p "manifest-$ARCH.json"
-      - name: Drive the signed production updater in the native login session
-        env:
-          ARCH: ${{ matrix.arch }}
-          SCENARIO: ${{ matrix.scenario }}
-          BASELINE_ONLY: ${{ inputs.baseline_preflight_only }}
-        run: |
-          candidate=candidate
-          if [[ "$BASELINE_ONLY" == true ]]; then candidate=-; fi
-          python3 harness/diagnostics/client-update-013/macos.py "$ARCH" "$SCENARIO" "$candidate" \
-            frozen/src-tauri/src/database/upstream_v31_schema.sql
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
-        if: always()
-        with:
-          name: osir-${{ inputs.baseline_preflight_only && 'baseline-preflight' || 'update' }}-018-mac-${{ matrix.arch }}-${{ matrix.scenario }}-${{ github.run_id }}-${{ github.run_attempt }}
-          path: ${{ runner.temp }}/osir-update-evidence
-          if-no-files-found: warn
-          retention-days: 14
+          console.log(JSON.stringify({node: process.version, uv: process.versions.uv, files:files.length, counts, samples}));
+          '@ | Set-Content -LiteralPath $probe
+          $PSNativeCommandUseErrorActionPreference = $false
+          foreach ($sourceDir in @($env:GITHUB_WORKSPACE, $copy)) {
+            Push-Location -LiteralPath $sourceDir
+            try {
+              if ((git rev-parse HEAD) -ne $env:OSIR_SOURCE_HEAD) { throw 'Wrong checkout commit' }
+              if (git status --porcelain) { throw 'Checkout is dirty' }
+              $drive = (Get-Item -LiteralPath $sourceDir).PSDrive.Name
+              $filesystem = (Get-Volume -DriveLetter $drive).FileSystem
+              Write-Host "FROZEN_CHECKOUT path=$sourceDir filesystem=$filesystem"
+              node $probe
+              if ($LASTEXITCODE -ne 0) { throw 'Metadata probe failed' }
+              node scripts/osir-ci-artifact.mjs preflight prod x86_64-pc-windows-msvc
+              Write-Host "ORIGINAL_PREFLIGHT filesystem=$filesystem exit=$LASTEXITCODE"
+            } finally {
+              Pop-Location
+            }
+          }
+          git worktree remove $copy
+          if ($LASTEXITCODE -ne 0) { throw 'Could not remove system-volume diagnostic checkout' }
