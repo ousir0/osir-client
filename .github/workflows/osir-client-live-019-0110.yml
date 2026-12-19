@@ -1,64 +1,32 @@
-name: OSIR Windows test runner and npm argv fixture
+name: OSIR real Codex AppX deployment contrast
 on:
   workflow_dispatch:
-    inputs:
-      source_head:
-        required: true
-        type: string
+
+permissions:
+  contents: read
+
 jobs:
-  probe:
-    runs-on: windows-2022
-    timeout-minutes: 7
+  compare:
+    name: Codex AppX contrast on ${{ matrix.runner }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 26
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [windows-2022, windows-2025]
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
         with:
-          ref: ${{ inputs.source_head }}
           persist-credentials: false
-      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38
+          sparse-checkout: diagnostics/codex-appx-lock.ps1
+          sparse-checkout-cone-mode: false
+      - name: Compare real old MSIX install, registration and upgrades
+        shell: powershell
+        run: ./diagnostics/codex-appx-lock.ps1
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        if: always()
         with:
-          node-version-file: .node-version
-          package-manager-cache: false
-      - name: Check argv forwarding including equals, Unicode and spaces
-        shell: pwsh
-        run: |
-          $root = Join-Path $env:RUNNER_TEMP 'osir-argv-fixture'
-          $runtime = Join-Path $root 'Node runtime'
-          $prefix = Join-Path $root '旧 npm 目录'
-          New-Item -ItemType Directory -Path $runtime,$prefix | Out-Null
-          $npm = Join-Path $runtime 'npm.cmd'
-          $script = Join-Path $root 'update.bat'
-          $node = (node -p process.execPath)
-          Set-Content -LiteralPath (Join-Path $runtime 'argv.cjs') -Value 'process.stdout.write(JSON.stringify(process.argv.slice(2)));'
-          Set-Content -LiteralPath $npm -Value ('@echo off' + "`r`n" + '"' + $node + '" "%~dp0argv.cjs" %*') -Encoding utf8NoBOM
-          Set-Content -LiteralPath $script -Value ('@chcp 65001>nul' + "`r`n" + '@echo off' + "`r`n" + 'call "' + $npm + '" i -g --prefix "' + $prefix + '" @openai/codex@latest --include=optional') -Encoding utf8NoBOM
-          $output = & $env:ComSpec /d /c $script
-          if ($LASTEXITCODE -ne 0) { throw 'The npm fixture failed' }
-          $expected = @('i', '-g', '--prefix', $prefix, '@openai/codex@latest', '--include=optional')
-          if (($output | ConvertFrom-Json -NoEnumerate | ConvertTo-Json -Compress) -cne ($expected | ConvertTo-Json -Compress)) { throw "Unexpected Node argv: $output" }
-          Write-Host "ARGV_PROBE_OK $output"
-      - name: Verify pinned libtest supports the combined filters and lists their union
-        shell: pwsh
-        run: |
-          rustup toolchain install 1.95 --profile minimal
-          if ($LASTEXITCODE -ne 0) { throw 'Could not install pinned Rust' }
-          $rs = Join-Path $env:RUNNER_TEMP 'osir-test-filters.rs'
-          $exe = Join-Path $env:RUNNER_TEMP 'osir-test-filters.exe'
-          @'
-          #[test]
-          fn apple() {}
-          #[test]
-          fn orange() {}
-          #[test]
-          fn pear() {}
-          #[test]
-          #[ignore = "isolated scenario"]
-          fn orange_ignored() {}
-          '@ | Set-Content -LiteralPath $rs
-          rustc +1.95 --crate-name osir_test_filters --test $rs -o $exe
-          if ($LASTEXITCODE -ne 0) { throw 'Could not compile libtest probe' }
-          $filters = @('apple', 'orange')
-          $list = & $exe --list --format terse @filters
-          if ($LASTEXITCODE -ne 0 -or $list.Count -ne 3 -or $list -notcontains 'apple: test' -or $list -notcontains 'orange: test' -or $list -notcontains 'orange_ignored: test') { throw 'Invalid test selection' }
-          $result = & $exe --test-threads=1 --format pretty @filters
-          if ($LASTEXITCODE -ne 0 -or $result -notcontains 'test apple ... ok' -or $result -notcontains 'test orange ... ok' -or $result -notcontains 'test orange_ignored ... ignored, isolated scenario') { throw "Unexpected combined test result: $result" }
-          Write-Host 'LIBTEST_FILTER_UNION_OK'
+          name: codex-appx-contrast-${{ matrix.runner }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/osir-appx-lock-evidence/
+          if-no-files-found: error
+          retention-days: 14
