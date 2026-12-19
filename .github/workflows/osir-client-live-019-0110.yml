@@ -100,8 +100,7 @@ jobs:
           $run = gh api "repos/$env:GITHUB_REPOSITORY/actions/runs/$env:ORIGINAL_RUN" | ConvertFrom-Json
           if ($LASTEXITCODE -ne 0) { throw 'Cannot read the original build run' }
           $original = $run.head_branch -ceq 'codex/release-build' -and $run.head_sha -ceq $env:OSIR_SOURCE_HEAD
-          $recovery = $run.head_branch -ceq 'codex/osir-018-windows-2022-runner' -and $run.head_sha -ceq '4740defe3730b2e70424d448fcd49daf98928666'
-          if ((!$original -and !$recovery) -or $run.id -ne $artifactRun -or $run.event -ne 'workflow_dispatch' -or $run.path -ne '.github/workflows/osir-windows-release.yml' -or $run.run_attempt -lt $attempt) { throw 'Unexpected build provenance' }
+          if (!$original -or $run.id -ne $artifactRun -or $run.event -ne 'workflow_dispatch' -or $run.path -ne '.github/workflows/osir-windows-release.yml' -or $run.run_attempt -lt $attempt) { throw 'Unexpected build provenance' }
           $jobs = gh api "repos/$env:GITHUB_REPOSITORY/actions/runs/$env:ORIGINAL_RUN/attempts/$attempt/jobs" | ConvertFrom-Json
           if ($LASTEXITCODE -ne 0 -or @($jobs.jobs | Where-Object { $_.run_id -eq $run.id -and $_.name -eq 'Windows x64 NSIS and packaged lifecycle' -and $_.run_attempt -eq $attempt -and $_.conclusion -eq 'success' -and $_.head_sha -ceq $run.head_sha }).Count -ne 1) { throw 'Original Windows build was not successful' }
           $artifacts = gh api "repos/$env:GITHUB_REPOSITORY/actions/runs/$env:ORIGINAL_RUN/artifacts" | ConvertFrom-Json
