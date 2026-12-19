@@ -98,7 +98,10 @@ jobs:
           $attempt = [int]$Matches[2]
           if ($artifactRun -cne $env:ORIGINAL_RUN) { throw 'Artifact belongs to a different build' }
           $run = gh api "repos/$env:GITHUB_REPOSITORY/actions/runs/$env:ORIGINAL_RUN" | ConvertFrom-Json
-          if ($LASTEXITCODE -ne 0 -or $run.head_sha -cne $env:OSIR_SOURCE_HEAD -or $run.event -ne 'workflow_dispatch' -or $run.head_branch -ne 'codex/release-build' -or $run.path -ne '.github/workflows/osir-windows-release.yml' -or $run.run_attempt -lt $attempt) { throw 'Unexpected build provenance' }
+          if ($LASTEXITCODE -ne 0) { throw 'Cannot read the original build run' }
+          $original = $run.head_branch -ceq 'codex/release-build' -and $run.head_sha -ceq $env:OSIR_SOURCE_HEAD
+          $recovery = $run.head_branch -ceq 'codex/osir-018-windows-2022-runner' -and $run.head_sha -ceq 'e07e603da751aaeaa7af697d1be960af153d4a2a'
+          if ((!$original -and !$recovery) -or $run.id -ne $artifactRun -or $run.event -ne 'workflow_dispatch' -or $run.path -ne '.github/workflows/osir-windows-release.yml' -or $run.run_attempt -lt $attempt) { throw 'Unexpected build provenance' }
           $jobs = gh api "repos/$env:GITHUB_REPOSITORY/actions/runs/$env:ORIGINAL_RUN/attempts/$attempt/jobs" | ConvertFrom-Json
           if ($LASTEXITCODE -ne 0 -or @($jobs.jobs | Where-Object { $_.run_id -eq $run.id -and $_.name -eq 'Windows x64 NSIS and packaged lifecycle' -and $_.run_attempt -eq $attempt -and $_.conclusion -eq 'success' -and $_.head_sha -ceq $run.head_sha }).Count -ne 1) { throw 'Original Windows build was not successful' }
           $artifacts = gh api "repos/$env:GITHUB_REPOSITORY/actions/runs/$env:ORIGINAL_RUN/artifacts" | ConvertFrom-Json
@@ -118,6 +121,17 @@ jobs:
           github-token: ${{ github.token }}
           run-id: ${{ inputs.windows_run }}
           path: candidate
+      - name: Bind the downloaded manifest to the frozen checkout and signed bytes
+        if: ${{ !inputs.baseline_preflight_only }}
+        env:
+          INSTALLER_SHA256: ${{ inputs.windows_sha256 }}
+          EXECUTABLE_SHA256: ${{ inputs.windows_exe_sha256 }}
+        run: |
+          $manifest = Get-Content -LiteralPath ./candidate/build-manifest.json -Raw | ConvertFrom-Json
+          if ($manifest.version -cne '0.1.18' -or $manifest.channel -cne 'prod' -or $manifest.target -cne 'x86_64-pc-windows-msvc') { throw 'Unexpected package identity' }
+          $source = $manifest.sourceProvenance
+          if ($source.git.head -cne $env:OSIR_SOURCE_HEAD -or $source.sourceSha256 -cne $env:OSIR_SOURCE_SHA256 -or $source.verifiedAtEnd -ne $true -or $source.git.dirty -ne $false -or $source.git.dirtyAtStart -ne $false) { throw 'Unexpected frozen package provenance' }
+          if ($manifest.installerArtifact.sha256 -cne $env:INSTALLER_SHA256 -or $manifest.mainExecutableArtifact.sha256 -cne $env:EXECUTABLE_SHA256) { throw 'Package manifest differs from the locally signed candidate' }
       - name: Drive the shipped Windows installer and update UI
         env:
           INSTALLER_SHA256: ${{ inputs.windows_sha256 }}
