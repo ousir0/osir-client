@@ -1,34 +1,15 @@
-name: OSIR frozen source Windows filesystem diagnostic
+name: OSIR Windows test runner and npm argv fixture
 on:
   workflow_dispatch:
     inputs:
       source_head:
         required: true
         type: string
-      source_sha256:
-        required: true
-        type: string
-
-permissions:
-  contents: read
-
 jobs:
-  compare:
-    name: Frozen source stat comparison on ${{ matrix.runner }}
-    runs-on: ${{ matrix.runner }}
-    timeout-minutes: 10
-    strategy:
-      fail-fast: false
-      matrix:
-        runner: [windows-2025, windows-2022]
-    env:
-      OSIR_SOURCE_HEAD: ${{ inputs.source_head }}
-      OSIR_SOURCE_SHA256: ${{ inputs.source_sha256 }}
+  probe:
+    runs-on: windows-2022
+    timeout-minutes: 7
     steps:
-      - name: Preserve LF
-        run: |
-          git config --global core.autocrlf false
-          git config --global core.eol lf
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
         with:
           ref: ${{ inputs.source_head }}
@@ -37,62 +18,47 @@ jobs:
         with:
           node-version-file: .node-version
           package-manager-cache: false
-      - name: Compare descriptor and path metadata and run the unchanged gate
+      - name: Check argv forwarding including equals, Unicode and spaces
         shell: pwsh
         run: |
-          if ((git rev-parse HEAD) -ne $env:OSIR_SOURCE_HEAD) { throw 'Wrong checkout commit' }
-          $copy = Join-Path $env:SystemDrive "osir-hash-diag-$env:GITHUB_RUN_ID-$env:GITHUB_RUN_ATTEMPT"
-          git worktree add --detach $copy $env:OSIR_SOURCE_HEAD
-          if ($LASTEXITCODE -ne 0) { throw 'Cannot stage frozen checkout on the system volume' }
-          $probe = Join-Path $env:RUNNER_TEMP 'osir-frozen-hash-stat.cjs'
+          $root = Join-Path $env:RUNNER_TEMP 'osir-argv-fixture'
+          $runtime = Join-Path $root 'Node runtime'
+          $prefix = Join-Path $root '旧 npm 目录'
+          New-Item -ItemType Directory -Path $runtime,$prefix | Out-Null
+          $npm = Join-Path $runtime 'npm.cmd'
+          $script = Join-Path $root 'update.bat'
+          $node = (Get-Command node.exe -CommandType Application).Source
+          Set-Content -LiteralPath (Join-Path $runtime 'argv.cjs') -Value 'process.stdout.write(JSON.stringify(process.argv.slice(2)));'
+          Set-Content -LiteralPath $npm -Value ('@echo off' + "`r`n" + '"' + $node + '" "%~dp0argv.cjs" %*') -Encoding utf8NoBOM
+          Set-Content -LiteralPath $script -Value ('@chcp 65001>nul' + "`r`n" + '@echo off' + "`r`n" + 'call "' + $npm + '" i -g --prefix "' + $prefix + '" @openai/codex@latest --include=optional') -Encoding utf8NoBOM
+          $output = & $env:ComSpec /d /c $script
+          if ($LASTEXITCODE -ne 0) { throw 'The npm fixture failed' }
+          $expected = @('i', '-g', '--prefix', $prefix, '@openai/codex@latest', '--include=optional')
+          if (($output | ConvertFrom-Json -NoEnumerate | ConvertTo-Json -Compress) -cne ($expected | ConvertTo-Json -Compress)) { throw "Unexpected Node argv: $output" }
+          Write-Host "ARGV_PROBE_OK $output"
+      - name: Verify pinned libtest supports the combined filters and lists their union
+        shell: pwsh
+        run: |
+          rustup toolchain install 1.95 --profile minimal
+          if ($LASTEXITCODE -ne 0) { throw 'Could not install pinned Rust' }
+          $rs = Join-Path $env:RUNNER_TEMP 'osir-test-filters.rs'
+          $exe = Join-Path $env:RUNNER_TEMP 'osir-test-filters.exe'
           @'
-          const fs = require('node:fs');
-          const cp = require('node:child_process');
-          const fields = ['dev', 'ino', 'mode', 'size', 'mtimeNs', 'ctimeNs'];
-          const files = cp.execFileSync('git', ['ls-files', '-z'], {encoding:'utf8'}).split('\0').filter(Boolean);
-          const counts = {before: {}, after: {}};
-          const samples = [];
-          function compare(phase, path, left, right) {
-            const differences = {};
-            for (const field of fields) {
-              if (left[field] === right[field]) continue;
-              counts[phase][field] = (counts[phase][field] || 0) + 1;
-              differences[field] = [String(left[field]), String(right[field])];
-            }
-            if (Object.keys(differences).length && samples.length < 8)
-              samples.push({phase, path, differences});
-          }
-          const buffer = Buffer.alloc(65536);
-          for (const path of files) {
-            const stat = fs.lstatSync(path, {bigint:true});
-            const fd = fs.openSync(path, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW | fs.constants.O_NONBLOCK);
-            try {
-              const before = fs.fstatSync(fd, {bigint:true});
-              compare('before', path, stat, before);
-              while (fs.readSync(fd, buffer, 0, buffer.length, null)) {}
-              compare('after', path, before, fs.fstatSync(fd, {bigint:true}));
-            } finally {
-              fs.closeSync(fd);
-            }
-          }
-          console.log(JSON.stringify({node: process.version, uv: process.versions.uv, files:files.length, counts, samples}));
-          '@ | Set-Content -LiteralPath $probe
-          $PSNativeCommandUseErrorActionPreference = $false
-          foreach ($sourceDir in @($env:GITHUB_WORKSPACE, $copy)) {
-            Push-Location -LiteralPath $sourceDir
-            try {
-              if ((git rev-parse HEAD) -ne $env:OSIR_SOURCE_HEAD) { throw 'Wrong checkout commit' }
-              if (git status --porcelain) { throw 'Checkout is dirty' }
-              $drive = (Get-Item -LiteralPath $sourceDir).PSDrive.Name
-              $filesystem = (Get-Volume -DriveLetter $drive).FileSystem
-              Write-Host "FROZEN_CHECKOUT path=$sourceDir filesystem=$filesystem"
-              node $probe
-              if ($LASTEXITCODE -ne 0) { throw 'Metadata probe failed' }
-              node scripts/osir-ci-artifact.mjs preflight prod x86_64-pc-windows-msvc
-              Write-Host "ORIGINAL_PREFLIGHT filesystem=$filesystem exit=$LASTEXITCODE"
-            } finally {
-              Pop-Location
-            }
-          }
-          git worktree remove $copy
-          if ($LASTEXITCODE -ne 0) { throw 'Could not remove system-volume diagnostic checkout' }
+          #[test]
+          fn apple() {}
+          #[test]
+          fn orange() {}
+          #[test]
+          fn pear() {}
+          #[test]
+          #[ignore = "isolated scenario"]
+          fn orange_ignored() {}
+          '@ | Set-Content -LiteralPath $rs
+          rustc +1.95 --crate-name osir_test_filters --test $rs -o $exe
+          if ($LASTEXITCODE -ne 0) { throw 'Could not compile libtest probe' }
+          $filters = @('apple', 'orange')
+          $list = & $exe --list --format terse @filters
+          if ($LASTEXITCODE -ne 0 -or $list.Count -ne 3 -or $list -notcontains 'apple: test' -or $list -notcontains 'orange: test' -or $list -notcontains 'orange_ignored: test') { throw 'Invalid test selection' }
+          $result = & $exe --test-threads=1 --format pretty @filters
+          if ($LASTEXITCODE -ne 0 -or $result -notcontains 'test apple ... ok' -or $result -notcontains 'test orange ... ok' -or $result -notcontains 'test orange_ignored ... ignored, isolated scenario') { throw "Unexpected combined test result: $result" }
+          Write-Host 'LIBTEST_FILTER_UNION_OK'
