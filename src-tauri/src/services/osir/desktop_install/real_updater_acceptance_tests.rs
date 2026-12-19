@@ -621,7 +621,7 @@ async fn osir_mirror_package_first_install_in_new_private_root() {
             // Exercise the same target validation, extraction, verification and
             // transactional activation as the actual app. The root directory
             // already exists and must never be treated as an application.
-            tokio::task::spawn_blocking(move || install_verified(lease, verified, None))
+            tokio::task::spawn_blocking(move || install_verified(lease, verified, None, false))
                 .await
                 .map_err(|_| InstallError::Storage)?
         }
@@ -686,4 +686,56 @@ async fn osir_mirror_package_first_install_in_new_private_root() {
     .unwrap();
     assert!(unchanged, "A protected installation fingerprint changed");
     outcome.expect("OSIR mirror first-install acceptance failed; see metadata report");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial_test::serial]
+#[ignore = "requires an explicitly supplied signed Codex ZIP and isolated macOS target"]
+async fn mac_desktop_real_signed_reinstall_and_restore() {
+    assert_eq!(std::env::var(OPT_IN).as_deref(), Ok("1"));
+    let zip = PathBuf::from(std::env::var_os("OSIR_ACCEPTANCE_SIGNED_ZIP").unwrap());
+    let plan = super::super::release::object_release(host_arch(), 0);
+    let build = plan.metadata().build;
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp
+        .path()
+        .canonicalize()
+        .unwrap()
+        .join("Applications/OSIR Codex");
+    initialize(&root).unwrap();
+    let coordinator = InstallCoordinator(Arc::new(Inner {
+        base_root: root.clone(),
+        target: root.join("Codex.app"),
+        root: root.clone(),
+        transport: ReleaseTransport::new().unwrap(),
+        active: Arc::new(Mutex::new(None)),
+    }));
+    let target = &coordinator.0.target;
+    let install = |previous| {
+        let verified =
+            VerifiedFile::verify_acceptance_file(&zip, &plan, &root.join("downloads")).unwrap();
+        let report = install_verified(
+            coordinator.lease().unwrap(),
+            verified,
+            previous,
+            previous.is_some(),
+        )
+        .unwrap();
+        assert_eq!(report.step, Step::Completed);
+        assert_eq!(report.build, Some(build));
+        fingerprint_bundle(target).unwrap()
+    };
+    let first = install(None);
+    let replacement = install(Some(build));
+    assert_ne!(first.inode, replacement.inode);
+    let local = coordinator.local(LocalAction::Inspect).await.unwrap();
+    assert!(!local.recovery_required);
+    assert_eq!(local.restore_points.len(), 1);
+    let restored = coordinator
+        .restore(local.restore_points[0].clone())
+        .await
+        .unwrap();
+    assert_eq!(restored.step, Step::RolledBack);
+    assert_eq!(fingerprint_bundle(target).unwrap(), first);
+    eprintln!("Verified isolated signed Codex build {build} install, reinstall and exact restore");
 }

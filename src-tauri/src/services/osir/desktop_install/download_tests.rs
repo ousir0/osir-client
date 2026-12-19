@@ -367,10 +367,36 @@ async fn resumed_artifact_requires_one_exact_complete_content_range() {
 }
 
 #[tokio::test]
+async fn mac_desktop_transient_http_preserves_verified_range_boundaries() {
+    let (result, requests, directory) = scripted_stream(
+        vec![
+            raw_response("502 Bad Gateway", &[("Content-Length", "0")], b""),
+            raw_response("200 OK", &[("Content-Length", "10")], b"abc"),
+            raw_response("503 Service Unavailable", &[("Content-Length", "0")], b""),
+            raw_response(
+                "206 Partial Content",
+                &[("Content-Range", "bytes 3-9/10"), ("Content-Length", "7")],
+                b"defghij",
+            ),
+        ],
+        10,
+        &Cancellation::default(),
+    )
+    .await;
+    let mut bytes = Vec::new();
+    result.unwrap().read_to_end(&mut bytes).unwrap();
+    assert_eq!(bytes, b"abcdefghij");
+    assert_eq!(requests.len(), 4);
+    assert!(has_range(&requests[2], 3));
+    assert!(has_range(&requests[3], 3));
+    assert_empty(&directory);
+}
+
+#[tokio::test]
 async fn resumed_http_encoding_and_invalid_full_headers_are_terminal() {
     for raw in [
         raw_response("416 Range Not Satisfiable", &[("Content-Length", "0")], b""),
-        raw_response("503 Service Unavailable", &[("Content-Length", "0")], b""),
+        raw_response("403 Forbidden", &[("Content-Length", "0")], b""),
         raw_response(
             "206 Partial Content",
             &[

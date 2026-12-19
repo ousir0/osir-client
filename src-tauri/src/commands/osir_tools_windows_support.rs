@@ -1,6 +1,13 @@
 //! Windows metadata and fixed-source policy. Pure policy tests never launch apps.
 use serde::Deserialize;
 
+#[path = "osir_codex_registration.rs"]
+mod registration;
+#[cfg(all(test, not(windows)))]
+use registration::CodexRegistration;
+#[cfg(windows)]
+pub(crate) use registration::{registered_codex, CodexRegistration};
+
 use crate::services::osir::windows_codex_package::{
     PACKAGE_FAMILY, PACKAGE_IDENTITY as CODEX_PACKAGE, PACKAGE_PUBLISHER as CODEX_PUBLISHER,
 };
@@ -162,7 +169,7 @@ $result = @()
 foreach ($p in $packages) {
   $m = Get-AppxPackageManifest -Package $p.PackageFullName -ErrorAction Stop
   $apps = @($m.Package.Applications.Application | Where-Object {
-    $_.Executable -match '^app[/\\](ChatGPT|Codex)\.exe$'
+    $_.Id -eq 'App' -and $_.Executable -match '^app[/\\](ChatGPT|Codex)\.exe$'
   })
   if ($apps.Count -ne 1) { throw 'ambiguous entry' }
   $a = $apps[0]
@@ -191,9 +198,12 @@ if (Test-Path -LiteralPath $key) {
     $entry=Get-ItemProperty -LiteralPath $key -ErrorAction Stop
     if ($entry.Publisher -ne 'Tencent Technology (Shenzhen) Company Limited' -or $entry.DisplayName -notmatch '^WorkBuddy( |$)') { throw 'registration' }
     if ($entry.DisplayIcon) {
-        $file=([string]$entry.DisplayIcon -replace ',[0-9]+$','').Trim('"')
-        if ($file -notmatch '^[A-Za-z]:\\' -or [IO.Path]::GetFileName($file) -ne 'WorkBuddy.exe' -or [IO.Path]::GetFullPath($file) -ne $file) { throw 'path' }
-        $root=Split-Path -Parent $file
+        $registeredFile=([string]$entry.DisplayIcon -replace ',[0-9]+$','').Trim('"')
+        if ($registeredFile -notmatch '^[A-Za-z]:\\' -or [IO.Path]::GetFileName($registeredFile) -ne 'WorkBuddy.exe' -or [IO.Path]::GetFullPath($registeredFile) -ne $registeredFile) { throw 'path' }
+        if (Test-Path -LiteralPath $registeredFile -PathType Leaf) {
+            $file=$registeredFile
+            $root=Split-Path -Parent $file
+        }
     }
 }
 $result = @()
@@ -237,17 +247,24 @@ if (Test-Path -LiteralPath $root -PathType Container) {
   $candidates += @(Get-ChildItem -LiteralPath $root -Directory -ErrorAction Stop |
     Where-Object { $_.Name -match '^app-[0-9][0-9A-Za-z.\-]*$' } |
     Select-Object -First 64 | ForEach-Object { Join-Path $_.FullName 'Claude.exe' })
+  $unverified = $false
   foreach ($file in $candidates) {
     if (-not (Test-Path -LiteralPath $file -PathType Leaf)) { continue }
-    $sig = Get-AuthenticodeSignature -LiteralPath $file -ErrorAction Stop
-    $v = (Get-Item -LiteralPath $file -ErrorAction Stop).VersionInfo
-    if ($sig.Status -ne 'Valid' -or $sig.SignerCertificate.Subject -notmatch 'Anthropic' -or $v.ProductName -ne 'Claude') { throw 'invalid Claude identity' }
+    try {
+      $sig = Get-AuthenticodeSignature -LiteralPath $file -ErrorAction Stop
+      $v = (Get-Item -LiteralPath $file -ErrorAction Stop).VersionInfo
+      if ($sig.Status -ne 'Valid' -or $sig.SignerCertificate.Subject -notmatch 'Anthropic' -or $v.ProductName -ne 'Claude') { throw 'invalid Claude identity' }
+    } catch {
+      $unverified = $true
+      continue
+    }
     $result += @{
       root = Split-Path -Parent $file; executable = $file; relative = 'Claude.exe'
       version = [string]$v.ProductVersion; family = $null; appId = $null
       protocol = $false; package = $null; publisher = [string]$sig.SignerCertificate.Subject
     }
   }
+  if ($result.Count -eq 0 -and $unverified) { throw 'no verified Claude installation' }
 }
 ConvertTo-Json -InputObject @($result) -Depth 5 -Compress
 "#;
@@ -277,7 +294,14 @@ pub(crate) async fn powershell(
     use std::process::Stdio;
     use tokio::io::AsyncReadExt;
     let exe = system_directory()?.join("WindowsPowerShell/v1.0/powershell.exe");
+    use base64::Engine;
     let prelude = "$ErrorActionPreference = 'Stop'; $ProgressPreference = 'SilentlyContinue'; [Console]::OutputEncoding = [Text.UTF8Encoding]::new($false);\n";
+    // Preserve embedded XPath quotes and non-ASCII paths on Windows PowerShell 5.1.
+    let bytes: Vec<u8> = format!("{prelude}{script}")
+        .encode_utf16()
+        .flat_map(u16::to_le_bytes)
+        .collect();
+    let encoded = base64::engine::general_purpose::STANDARD.encode(bytes);
     let mut command = tokio::process::Command::new(exe);
     command.creation_flags(0x0800_0000);
     let mut child = command
@@ -285,8 +309,8 @@ pub(crate) async fn powershell(
             "-NoLogo",
             "-NoProfile",
             "-NonInteractive",
-            "-Command",
-            &format!("{prelude}{script}"),
+            "-EncodedCommand",
+            &encoded,
         ])
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -319,7 +343,15 @@ pub(crate) async fn powershell(
 #[cfg(windows)]
 pub(crate) async fn discover(id: &str) -> Result<Vec<Installation>, String> {
     let script = match id {
-        "codex" => CODEX_DISCOVERY,
+        "codex" => {
+            return match registered_codex().await? {
+                None => Ok(Vec::new()),
+                Some(package) => package
+                    .entry
+                    .map(|entry| vec![entry])
+                    .ok_or_else(|| "已安装 Codex，但无法确认应用入口，请在工具管理中修复".into()),
+            }
+        }
         "claude-desktop" => CLAUDE_DISCOVERY,
         "workbuddy" => WORKBUDDY_DISCOVERY,
         _ => return Err("此 Windows 桌面应用尚未接入检测与控制".into()),

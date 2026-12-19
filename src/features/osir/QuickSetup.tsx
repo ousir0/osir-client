@@ -26,6 +26,7 @@ import {
 } from "./WorkBuddyInstaller";
 import { settingsApi } from "@/lib/api";
 import { invoke } from "@tauri-apps/api/core";
+import { isMac, isWindows } from "@/lib/platform";
 import { workBuddyLaunchNotice, type WorkBuddyLaunch } from "./workbuddyLaunch";
 import type { useLocalTools } from "./toolsApi";
 import {
@@ -127,6 +128,7 @@ function SetupDialog({
   const [step, setStep] = useState<Step>("choose");
   const [choice, choose] = useState<ToolId>();
   const [busy, setBusy] = useState(false);
+  const [codexReady, setCodexReady] = useState(false);
   const [working, setWorking] = useState(false);
   const [dirty, setDirty] = useState(false);
   const [editing, setEditing] = useState(false);
@@ -158,8 +160,14 @@ function SetupDialog({
   const tool = choice ?? choices[0].id;
   const name = TOOL_NAMES[tool];
   const info = items.find((i) => i.id === tool);
+  const windows = isWindows();
+  const manageCodex = tool === "codex" && (windows || isMac());
   const ready =
-    !inventory.isError && !inventory.isFetching && setupState(info) === "ready";
+    manageCodex && step === "install"
+      ? codexReady
+      : !inventory.isError &&
+        !inventory.isFetching &&
+        setupState(info) === "ready";
   const locked = busy || working;
   const history = useToolLifecycleResults();
   const lifecycle =
@@ -168,6 +176,12 @@ function SetupDialog({
       : history.get(tool);
   const previous = useRef(lifecycle);
   const [completed, setCompleted] = useState(false);
+  useEffect(() => {
+    if (step !== "install") {
+      setCodexReady(false);
+      setCompleted(false);
+    }
+  }, [step]);
   useEffect(() => {
     if (
       step === "install" &&
@@ -181,6 +195,10 @@ function SetupDialog({
   }, [step, lifecycle, tool]);
   useEffect(() => {
     if (!completed || busy || step !== "install") return;
+    if (manageCodex) {
+      if (codexReady) setStep("connect");
+      return;
+    }
     setCompleted(false);
     setWorking(true);
     void inventory
@@ -193,7 +211,7 @@ function SetupDialog({
           setStep("connect");
       })
       .finally(() => setWorking(false));
-  }, [completed, busy, step, tool, inventory.refetch]);
+  }, [completed, busy, step, tool, inventory.refetch, manageCodex, codexReady]);
 
   function leave(action: "back" | "close", confirmed = false) {
     if (locked) return;
@@ -292,7 +310,9 @@ function SetupDialog({
                 {step === "choose"
                   ? "你想使用哪个工具？"
                   : step === "install"
-                    ? (ready ? "更新 " : "安装 ") + name
+                    ? manageCodex
+                      ? "管理 Codex"
+                      : (ready ? "更新 " : "安装 ") + name
                     : step === "connect"
                       ? groupEditing
                         ? "切换密钥分组"
@@ -311,13 +331,15 @@ function SetupDialog({
                 {step === "choose"
                   ? "已安装的工具排在前面。先配置一个，其他工具可以稍后添加。"
                   : step === "install"
-                    ? tool === "claude-desktop"
-                      ? ready
-                        ? "请在 Claude 桌面客户端内检查更新。完成后可使用当前版本继续。"
-                        : "请按官方提示完成安装。若无法访问，请检查网络或系统代理。"
-                      : tool === "workbuddy"
-                        ? "安装完成后将自动检测，确认版本后即可继续。"
-                        : "安装完成后会自动检测并进入密钥选择。"
+                    ? manageCodex
+                      ? "检查本机安装、更新或修复 Codex。"
+                      : tool === "claude-desktop"
+                        ? ready
+                          ? "请在 Claude 桌面客户端内检查更新。完成后可使用当前版本继续。"
+                          : "请按官方提示完成安装。若无法访问，请检查网络或系统代理。"
+                        : tool === "workbuddy"
+                          ? "安装完成后将自动检测，确认版本后即可继续。"
+                          : "安装完成后会自动检测并进入密钥选择。"
                     : step === "connect"
                       ? groupEditing
                         ? "为这把密钥选择一个适用于 " + name + " 的分组。"
@@ -341,15 +363,21 @@ function SetupDialog({
           {step === "choose" && (
             <ToolUpdatesProvider
               desktop
-              installations={items}
+              installations={
+                windows
+                  ? items.map((item) =>
+                      item.id === "codex" ? { ...item, path: null } : item,
+                    )
+                  : items
+              }
               onManageDesktop={() => setStep("install")}
             >
               <Picker
                 inventory={inventory}
                 tool={tool}
                 choose={choose}
-                next={(s) => {
-                  choose(tool);
+                next={(s, id = tool) => {
+                  choose(id);
                   setStep(s);
                 }}
               />
@@ -368,6 +396,9 @@ function SetupDialog({
               <CodexDesktopPanel
                 desktop
                 onBusyChange={setBusy}
+                onInstallationReadyChange={
+                  manageCodex ? setCodexReady : undefined
+                }
                 setupFooter={footer}
                 onInstalled={() => setCompleted(true)}
               />
@@ -575,12 +606,14 @@ function Picker({
   inventory: Props["inventory"];
   tool: ToolId;
   choose: (id: ToolId) => void;
-  next: (step: Step) => void;
+  next: (step: Step, tool?: ToolId) => void;
 }) {
   const updates = useSetupUpdates();
   const choices = setupChoices(inventory.data ?? []);
   const current = choices.find((c) => c.id === tool)!;
   const status = setupState(current.info);
+  const desktopCodex = isWindows() || isMac();
+  const manageCodex = tool === "codex" && desktopCodex;
   const { data: buddy } = useBuddyPackage(tool === "workbuddy");
   const update =
     tool === "workbuddy" && buddy && buddyUpdate(current.info, buddy)
@@ -592,6 +625,9 @@ function Picker({
       <p role="alert">
         工具检测失败。
         <button onClick={() => void inventory.refetch()}>重新检测</button>
+        {desktopCodex && (
+          <button onClick={() => next("install", "codex")}>管理 Codex</button>
+        )}
       </p>
     );
   return (
@@ -629,9 +665,19 @@ function Picker({
           <RefreshCw size={14} />
           重新检测
         </button>
-        {(tool === "workbuddy" || tool === "claude-desktop") &&
-        status === "ready" &&
-        !update ? (
+        {manageCodex ? (
+          <>
+            {update && <span>可更新至 {update.latest}</span>}
+            <button
+              className={status === "ready" ? "" : "primary"}
+              onClick={() => next("install")}
+            >
+              {status === "missing" ? "安装 " + TOOL_NAMES[tool] : "管理 Codex"}
+            </button>
+          </>
+        ) : (tool === "workbuddy" || tool === "claude-desktop") &&
+          status === "ready" &&
+          !update ? (
           <button onClick={() => next("install")}>查看更新方式</button>
         ) : update ? (
           <>
@@ -641,7 +687,7 @@ function Picker({
         ) : updates?.checking ? (
           <span>正在检查更新…</span>
         ) : null}
-        {status !== "unknown" && (
+        {(manageCodex ? status === "ready" : status !== "unknown") && (
           <button
             className="primary"
             disabled={inventory.isFetching}

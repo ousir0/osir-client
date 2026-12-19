@@ -70,7 +70,12 @@ fn update_node_version(tool: &str) -> Option<String> {
     let installs = enumerate_tool_installations(tool);
     let inst = default_install(&installs)?;
     let real = inst.real.to_string_lossy();
-    if !real.replace('\\', "/").contains("/node_modules/") || inst.source == "bun" {
+    let package_target = real.replace('\\', "/").contains("/node_modules/");
+    #[cfg(target_os = "windows")]
+    let npm_owned = tool_lifecycle_windows::npm_owned_prefix(tool, inst).is_some();
+    #[cfg(not(target_os = "windows"))]
+    let npm_owned = false;
+    if (!package_target && !npm_owned) || inst.source == "bun" {
         return None;
     }
     #[cfg(not(target_os = "windows"))]
@@ -79,6 +84,14 @@ fn update_node_version(tool: &str) -> Option<String> {
     }
 
     let sibling = update_node_sibling(tool, &inst.path, &real).filter(|node| node.is_file());
+    #[cfg(target_os = "windows")]
+    let sibling = if npm_owned {
+        tool_lifecycle_windows::npm_for_update(inst)
+            .and_then(|npm| npm.parent().map(|dir| dir.join("node.exe")))
+            .filter(|node| node.is_file())
+    } else {
+        sibling
+    };
     let node = match sibling {
         Some(node) => node,
         None => resolve_path_default(

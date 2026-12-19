@@ -2,13 +2,18 @@ import { createPortal } from "react-dom";
 import { useEffect, useRef, useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { invoke } from "@tauri-apps/api/core";
-import { isWindows } from "@/lib/platform";
+import { isMac, isWindows } from "@/lib/platform";
+import { settingsApi } from "@/lib/api";
 import { Download, Check, Folder, RefreshCw, RotateCcw } from "lucide-react";
 import { toast } from "@/lib/toast";
 import { connectionError } from "./errors";
 import { ConfirmDialog } from "@/components/ConfirmDialog";
 import { SupportedToolIcon } from "./SupportedToolIcon";
-import { LOCAL_TOOLS_QUERY, useLocalTools } from "./toolsApi";
+import {
+  DESKTOP_RUNTIME_QUERY,
+  LOCAL_TOOLS_QUERY,
+  useLocalTools,
+} from "./toolsApi";
 import { ToolLaunchButton } from "./ToolLaunchButton";
 import {
   CODEX_INSTALL_SOURCES,
@@ -57,6 +62,9 @@ type LocalReport = Pick<
   "installedBuild" | "targetPath" | "restorePoints"
 > & {
   recoveryRequired: boolean;
+  canRepair?: boolean;
+  repairRecommended?: boolean;
+  installedVersion?: string | null;
   updateBlockedReason?: string | null;
   platform?: "macos" | "windows";
   installMethod?: "microsoft_store" | "windows_msix";
@@ -92,11 +100,13 @@ function downloadProgress(report: InstallerStatus["download"]) {
   };
 }
 type PhaseHistory = { operationId: string; phases: string[]; ended: boolean };
+type OperationKind = "check" | "install" | "recover" | "repair" | "other";
 type InstallOutcome = "completed" | "failed" | "cancelled" | null;
 type DesktopOperationResult = {
   working: boolean;
   message: string;
   failed: boolean;
+  requiresVersionCheck: boolean;
 };
 const DESKTOP_OPERATION_QUERY = ["osir-codex-operation-result"] as const;
 const installSteps = ["下载", "校验", "安装", "完成"];
@@ -171,15 +181,19 @@ export function CodexDesktopPanel({
   setupFooter,
   onInstalled,
   onBusyChange,
+  onInstallationReadyChange,
   onNavigationBlockedChange,
 }: {
   desktop: boolean;
   setupFooter?: HTMLElement | null;
   onInstalled?: () => void;
   onBusyChange?: (busy: boolean) => void;
+  onInstallationReadyChange?: (ready: boolean) => void;
   onNavigationBlockedChange?: (blocked: boolean) => void;
 }) {
   const queryClient = useQueryClient();
+  const windows = isWindows();
+  const mac = isMac();
   const tools = useLocalTools(desktop);
   const currentCodex = tools.data?.find((item) => item.id === "codex");
   const detection = useQuery({
@@ -187,13 +201,14 @@ export function CodexDesktopPanel({
     queryFn: async () =>
       await invoke<DesktopDetection>("osir_codex_desktop_detection"),
     enabled: desktop,
+    networkMode: "always",
     retry: false,
     throwOnError: false,
     staleTime: 60_000,
   });
   const [selectedTarget, setSelectedTarget] = useState<string | null>(null);
   const targetPath =
-    selectedTarget === ""
+    windows || selectedTarget === ""
       ? undefined
       : (selectedTarget ??
         currentCodex?.path ??
@@ -212,16 +227,22 @@ export function CodexDesktopPanel({
     installedBuild: number | null;
     actualSource: CodexInstallSource;
     githubMirror?: boolean;
+    reinstall: boolean;
   } | null>(null);
+  const [repairConfirmation, setRepairConfirmation] = useState<{
+    targetPath: string;
+    installedBuild: number;
+  } | null>(null);
+  const repairButton = useRef<HTMLButtonElement>(null);
   const [restorePoint, setRestorePoint] = useState<
     ReleaseCheck["restorePoints"][number] | null
   >(null);
   const nativeStatus = useRef<InstallerStatus | null>(null);
   const [status, setStatus] = useState<InstallerStatus | null>(null);
   const [history, setHistory] = useState<PhaseHistory | null>(null);
-  const [operationKind, setOperationKind] = useState<
-    "install" | "other" | null
-  >(null);
+  const [operationKind, setOperationKind] = useState<OperationKind | null>(
+    null,
+  );
   const [installOutcome, setInstallOutcome] = useState<InstallOutcome>(null);
   const [statusUnavailable, setStatusUnavailable] = useState(false);
   const [statusRetry, setStatusRetry] = useState(0);
@@ -240,23 +261,37 @@ export function CodexDesktopPanel({
       return result;
     },
     enabled: false,
+    networkMode: "always",
     retry: false,
     refetchOnWindowFocus: false,
     staleTime: 60_000,
   });
-  const release = releaseQuery.isError ? undefined : releaseQuery.data;
   const clearRelease = () => {
     void queryClient.resetQueries({ queryKey: ["osir-codex-update-check"] });
   };
   const operation = useQuery<DesktopOperationResult>({
     queryKey: DESKTOP_OPERATION_QUERY,
-    queryFn: () => ({ working: false, message: "", failed: false }),
-    initialData: { working: false, message: "", failed: false },
+    queryFn: () => ({
+      working: false,
+      message: "",
+      failed: false,
+      requiresVersionCheck: false,
+    }),
+    initialData: {
+      working: false,
+      message: "",
+      failed: false,
+      requiresVersionCheck: false,
+    },
     enabled: false,
     gcTime: Infinity,
     staleTime: Infinity,
   });
-  const { working, message, failed } = operation.data;
+  const { working, message, failed, requiresVersionCheck } = operation.data;
+  const release =
+    releaseQuery.isError || (mac && requiresVersionCheck)
+      ? undefined
+      : releaseQuery.data;
   const updateOperation = (patch: Partial<DesktopOperationResult>) =>
     queryClient.setQueryData<DesktopOperationResult>(
       DESKTOP_OPERATION_QUERY,
@@ -264,6 +299,7 @@ export function CodexDesktopPanel({
         working: false,
         message: "",
         failed: false,
+        requiresVersionCheck: false,
         ...previous,
         ...patch,
       }),
@@ -336,7 +372,7 @@ export function CodexDesktopPanel({
   }, [desktop, working, statusRetry]);
   async function run(
     action: () => Promise<OperationNotice>,
-    kind: "install" | "other" = "other",
+    kind: OperationKind = "other",
   ) {
     if (working || operationLock.current || nativeStatus.current?.operationId)
       return;
@@ -371,25 +407,47 @@ export function CodexDesktopPanel({
       setMessage(detail);
       if (cancelled) toast.info(detail);
       else toast.error(detail);
-      if (kind === "install")
+      if (kind === "install") {
+        if (mac) updateOperation({ requiresVersionCheck: true });
         setInstallOutcome(cancelled ? "cancelled" : "failed");
+      }
     } finally {
       operationLock.current = false;
       setWorking(false);
       // Keep the receipt and inventory fresh even when the user left this page.
-      void queryClient.invalidateQueries({
-        queryKey: ["osir-codex-install-local"],
-      });
-      void queryClient.invalidateQueries({ queryKey: ["osir-codex-desktop"] });
-      void queryClient.invalidateQueries({ queryKey: LOCAL_TOOLS_QUERY });
+      refreshInstallation();
     }
+  }
+  function refreshInstallation() {
+    void queryClient.invalidateQueries({
+      queryKey: ["osir-codex-install-local"],
+    });
+    void queryClient.invalidateQueries({ queryKey: ["osir-codex-desktop"] });
+    void queryClient
+      .invalidateQueries({ queryKey: LOCAL_TOOLS_QUERY })
+      .then(() => {
+        if (windows)
+          void queryClient.invalidateQueries({
+            queryKey: DESKTOP_RUNTIME_QUERY,
+          });
+      });
   }
   async function check() {
     const checkedTarget = targetPath;
+    const inspection = local.isFetching
+      ? await local.refetch({ cancelRefetch: false })
+      : local;
+    if (inspection.data?.recoveryRequired)
+      throw new Error("请先恢复未完成的安装，再检查更新。");
     const result = await releaseQuery.refetch({ throwOnError: true });
     if (checkedTarget !== targetRef.current)
       throw new Error("安装位置已变化，请重新检查更新。");
     if (!result.data) throw new Error("未能读取版本，请重试。");
+    if (mac) updateOperation({ requiresVersionCheck: false });
+    if (result.data.comparisonComplete === false)
+      return "未能比较版本，请重新检测安装状态。";
+    if (result.data.release.build < (result.data.installedBuild ?? 0))
+      return "可下载版本低于当前版本。";
     return result.data.release.updateAvailable
       ? "已获取可安装版本。"
       : "已是最新版本。";
@@ -402,6 +460,7 @@ export function CodexDesktopPanel({
         ...(targetPath ? { targetPath } : {}),
       }),
     enabled: desktop && !working && !externalWorking,
+    networkMode: "always",
     refetchOnWindowFocus: false,
     // The overview's version check shares the native installer lease. Busy
     // means inspection is queued behind that read, not a broken installation.
@@ -414,8 +473,7 @@ export function CodexDesktopPanel({
   });
   const active = working || !!status?.operationId;
   const systemInstall = local.data?.installMethod === "microsoft_store";
-  const windowsPackageInstall =
-    local.data?.platform === "windows" || isWindows();
+  const windowsPackageInstall = local.data?.platform === "windows" || windows;
   useEffect(() => {
     if (systemInstall && source === "osir_mirror") setSource("official");
   }, [systemInstall, source, setSource]);
@@ -425,7 +483,10 @@ export function CodexDesktopPanel({
     currentPhase === "downloading" && !installOutcome
       ? downloadProgress(status?.download)
       : null;
-  const canCancel = !!currentPhase && cancellablePhases.has(currentPhase);
+  const repairing = working && operationKind === "repair";
+  const checking = working && operationKind === "check";
+  const canCancel =
+    !repairing && !!currentPhase && cancellablePhases.has(currentPhase);
   const showInstallSteps =
     operationKind === "install" ||
     (operationKind === null &&
@@ -464,27 +525,31 @@ export function CodexDesktopPanel({
       ? "未记录"
       : "待处理";
   });
-  const phaseMessage = statusUnavailable
-    ? "暂时无法读取当前阶段，最近记录已保留；请重试。"
-    : status?.operationId
-      ? currentPhase
-        ? phaseDetails(currentPhase).description
-        : "安装器尚未提供当前阶段，请稍候…"
-      : working
-        ? "正在等待安装器报告阶段…"
-        : history?.ended
-          ? "操作已结束，请查看本地安装状态确认结果。"
-          : status
-            ? "当前没有进行中的安装器操作。"
-            : "正在读取安装器状态…";
+  const phaseMessage = repairing
+    ? "正在修复 Codex，请保持客户端打开…"
+    : statusUnavailable
+      ? "暂时无法读取当前阶段，最近记录已保留；请重试。"
+      : status?.operationId
+        ? currentPhase
+          ? phaseDetails(currentPhase).description
+          : "安装器尚未提供当前阶段，请稍候…"
+        : working
+          ? "正在等待安装器报告阶段…"
+          : history?.ended
+            ? "操作已结束，请查看本地安装状态确认结果。"
+            : status
+              ? "当前没有进行中的安装器操作。"
+              : "正在读取安装器状态…";
+  const confirmationOpen =
+    !!installConfirmation || !!repairConfirmation || !!restorePoint;
   useEffect(() => {
-    onBusyChange?.(active || !!installConfirmation || !!restorePoint);
+    onBusyChange?.(active || confirmationOpen);
     return () => onBusyChange?.(false);
-  }, [active, installConfirmation, restorePoint, onBusyChange]);
+  }, [active, confirmationOpen, onBusyChange]);
   useEffect(() => {
-    onNavigationBlockedChange?.(!!installConfirmation || !!restorePoint);
+    onNavigationBlockedChange?.(confirmationOpen);
     return () => onNavigationBlockedChange?.(false);
-  }, [installConfirmation, restorePoint, onNavigationBlockedChange]);
+  }, [confirmationOpen, onNavigationBlockedChange]);
   const restorePoints = local.data?.restorePoints ?? [];
   const installations = Array.from(
     new Map(
@@ -500,39 +565,93 @@ export function CodexDesktopPanel({
   const managedPath = local.data?.targetPath.replace(/[/]+$/, "");
   const isManaged = (path: string) =>
     !!managedPath && path.replace(/[/]+$/, "") === managedPath;
+  const registered =
+    local.data?.installedBuild != null || !!local.data?.installedVersion;
+  const repairRecommended = local.data?.repairRecommended === true;
+  const canRepair =
+    windowsPackageInstall &&
+    local.data?.canRepair === true &&
+    !!local.data.targetPath &&
+    local.data.installedBuild != null &&
+    Number.isSafeInteger(local.data.installedBuild);
+  const ready =
+    desktop &&
+    local.isSuccess &&
+    !local.isFetching &&
+    registered &&
+    !repairRecommended &&
+    !local.data.recoveryRequired;
+  useEffect(() => {
+    onInstallationReadyChange?.(ready);
+  }, [ready, onInstallationReadyChange]);
+  const windowsMissing =
+    local.isSuccess && !registered && detection.data?.status === "not_found";
+  const detectionLabels = {
+    detected: "已检测到安装",
+    not_found: "未在标准目录发现安装",
+    inspection_failed: "暂不能确定安装状态",
+    unsupported: "当前平台不支持本地检测",
+  };
+  const windowsLabel = registered
+    ? "当前 Windows 用户已安装 Codex"
+    : windowsMissing
+      ? "当前 Windows 用户尚未安装 Codex"
+      : detection.data?.status === "detected"
+        ? detectionLabels.detected
+        : !local.isError &&
+            !detection.isError &&
+            (local.isPending || detection.isPending)
+          ? "正在检测安装状态…"
+          : detectionLabels.inspection_failed;
   const label = !desktop
     ? "请在桌面客户端检测"
-    : detection.isPending
-      ? "正在检测安装状态…"
-      : detection.isError
-        ? "检测失败，请重试"
-        : detection.data.status === "not_found" && windowsPackageInstall
-          ? "当前 Windows 用户尚未安装 Codex"
-          : {
-              detected: "已检测到安装",
-              not_found: "未在标准目录发现安装",
-              inspection_failed: "暂不能确定安装状态",
-              unsupported: "当前平台不支持本地检测",
-            }[detection.data.status];
+    : windowsPackageInstall
+      ? windowsLabel
+      : detection.isPending
+        ? "正在检测安装状态…"
+        : detection.isError
+          ? "检测失败，请重试"
+          : detectionLabels[detection.data.status];
+  const recoveryRequired =
+    !windowsPackageInstall && local.data?.recoveryRequired === true;
+  const savedRecoveryPath =
+    !windowsPackageInstall &&
+    !!targetPath &&
+    detection.data?.recoveryTargets?.includes(targetPath);
+  const showRecovery = recoveryRequired || (local.isError && savedRecoveryPath);
   async function recover() {
-    const reports = await invoke<InstallReport[]>(
-      "osir_codex_install_recover",
-      { ...(targetPath ? { targetPath } : {}) },
-    );
-    if (
-      reports.some(
-        (r) =>
-          ![
-            "completed",
-            "rolled_back",
-            "retired_completed",
-            "retired_rolled_back",
-          ].includes(r.step),
+    const recoveryPath = local.data?.targetPath ?? targetPath;
+    try {
+      const reports = await invoke<InstallReport[]>(
+        "osir_codex_install_recover",
+        { ...(recoveryPath ? { targetPath: recoveryPath } : {}) },
+      );
+      if (
+        !Array.isArray(reports) ||
+        reports.some(
+          (r) =>
+            ![
+              "completed",
+              "rolled_back",
+              "retired_completed",
+              "retired_rolled_back",
+            ].includes(r.step),
+        )
       )
-    )
-      throw new Error("恢复尚未完成，请检查安装目录；不要启动此安装。");
-    void detection.refetch();
-    return "已检查未完成的安装并执行恢复。";
+        throw new Error("安装仍需恢复，请退出 Codex 后重试。");
+      const fresh = await local.refetch({ cancelRefetch: false });
+      if (
+        fresh.isError ||
+        !fresh.data ||
+        (recoveryPath && fresh.data.targetPath !== recoveryPath)
+      )
+        throw new Error("未能确认恢复结果，请重新检测。");
+      if (fresh.data.recoveryRequired)
+        throw new Error("安装仍需恢复，请退出 Codex 后重试。");
+      return reports.length ? "安装恢复完成。" : "未发现需要恢复的安装。";
+    } finally {
+      clearRelease();
+    }
   }
   const installedBuild = local.data?.installedBuild ?? 0;
   const comparisonComplete =
@@ -541,22 +660,103 @@ export function CodexDesktopPanel({
     !!local.data &&
     release.targetPath === local.data.targetPath &&
     release.installedBuild === local.data.installedBuild;
-  const canInstall =
-    !!release?.release.updateAvailable &&
-    (!release.source || release.source === source) &&
-    release.release.build > installedBuild &&
+  const canApplyRelease =
     comparisonComplete &&
-    !local.isError &&
-    !local.isFetching &&
-    !!local.data &&
+    local.isSuccess &&
     !local.data.recoveryRequired &&
     !local.data.updateBlockedReason;
+  const canInstall =
+    canApplyRelease &&
+    !local.isFetching &&
+    !!release?.release.updateAvailable &&
+    (!release.source || release.source === source) &&
+    release.release.build > installedBuild;
+  const sameBuild =
+    !!release && installedBuild > 0 && release.release.build === installedBuild;
+  const reinstall =
+    mac &&
+    !windowsPackageInstall &&
+    sameBuild &&
+    canApplyRelease &&
+    release.comparisonComplete === true &&
+    release.source === source &&
+    !!release.actualSource &&
+    release.actualSource !== "auto" &&
+    !!release.targetPath &&
+    (!targetPath || targetPath === release.targetPath) &&
+    Number.isSafeInteger(installedBuild) &&
+    local.data?.recoveryRequired === false;
+  const canReinstall = reinstall && !local.isFetching;
+  const prioritizeFeedback = mac && operationKind !== "check";
+  const operationFeedback = message &&
+    !(showRecovery && failed && operationKind === "recover") &&
+    !(reinstall && message === "已是最新版本。") && (
+      <p role={failed ? "alert" : "status"} className="osir-desktop-feedback">
+        {message}
+      </p>
+    );
+  const showMacDownload =
+    mac &&
+    !windowsPackageInstall &&
+    !showRecovery &&
+    (local.isError ||
+      !!local.data?.updateBlockedReason ||
+      releaseQuery.isError ||
+      requiresVersionCheck ||
+      failed ||
+      installOutcome === "failed" ||
+      sameBuild ||
+      (comparisonComplete && release.release.build < installedBuild));
+  async function openMacDownload() {
+    try {
+      await settingsApi.openExternal("https://developers.openai.com/codex/app");
+    } catch {
+      throw new Error("无法打开官方下载页，请重试。");
+    }
+    return {
+      message: "已打开官方下载页。请先退出 Codex，安装完成后返回重新检测。",
+      handedOff: true as const,
+    };
+  }
   const otherInstallations = installations.filter(
     (installation) => !isManaged(installation.path),
   );
-  const selectedVersion = installations.find((installation) =>
-    isManaged(installation.path),
-  )?.version;
+  const selectedVersion =
+    local.data?.installedVersion ||
+    installations.find((installation) => isManaged(installation.path))?.version;
+  const windowsVersionUnknown =
+    windowsPackageInstall && !registered && !windowsMissing;
+  async function repair(expected: NonNullable<typeof repairConfirmation>) {
+    if (
+      !canRepair ||
+      local.isError ||
+      local.isFetching ||
+      expected.targetPath !== local.data?.targetPath ||
+      expected.installedBuild !== local.data?.installedBuild
+    )
+      throw new Error("安装状态已变化，请重新检测后重试。");
+    clearRelease();
+    const result = await invoke<InstallReport>("osir_codex_install_local", {
+      action: "repair",
+      targetPath: expected.targetPath,
+      expectedInstalledBuild: expected.installedBuild,
+    });
+    if (result?.step !== "completed" || result.installed !== true)
+      throw new Error("未能确认修复完成，请重新检测后重试。");
+    return "Codex 修复完成。";
+  }
+  async function openStore() {
+    await invoke("osir_codex_install_local", { action: "store" });
+    return {
+      message: "已打开 Microsoft Store，请完成安装或更新后重新检测。",
+      handedOff: true as const,
+    };
+  }
+  function checkWindowsRelease() {
+    setMessage("");
+    setFailed(false);
+    void releaseQuery.refetch();
+  }
   async function install(expected: NonNullable<typeof installConfirmation>) {
     if (
       !release ||
@@ -564,18 +764,24 @@ export function CodexDesktopPanel({
       expected.build !== release.release.build ||
       expected.targetPath !== local.data?.targetPath ||
       expected.installedBuild !== local.data?.installedBuild ||
-      !canInstall
+      expected.actualSource !== (release.actualSource ?? source) ||
+      !(expected.reinstall ? canReinstall : canInstall)
     )
       throw new Error("版本、更新源或安装状态已改变，请重新检查。");
-    const result = await invoke<InstallReport>("osir_codex_install_start", {
-      source: expected.source,
-      expectedBuild: expected.build,
-      targetPath: expected.targetPath,
-      expectedInstalledBuild: expected.installedBuild,
-      expectedSource: expected.actualSource,
-    });
-    void detection.refetch();
-    clearRelease();
+    if (windowsPackageInstall) clearRelease();
+    let result: InstallReport;
+    try {
+      result = await invoke<InstallReport>("osir_codex_install_start", {
+        source: expected.source,
+        expectedBuild: expected.build,
+        targetPath: expected.targetPath,
+        expectedInstalledBuild: expected.installedBuild,
+        expectedSource: expected.actualSource,
+        ...(expected.reinstall ? { reinstall: true } : {}),
+      });
+    } finally {
+      if (!windowsPackageInstall) clearRelease();
+    }
     if (
       systemInstall &&
       result.step === "system_install_requested" &&
@@ -589,11 +795,17 @@ export function CodexDesktopPanel({
       };
     }
     if (result.step !== "completed")
-      throw new Error("安装未完成，请检查本地状态并恢复未完成的安装。");
+      throw new Error(
+        windowsPackageInstall
+          ? "未能确认安装完成，请重新检测后重试。"
+          : "安装未完成，请检查本地状态并恢复未完成的安装。",
+      );
     setInstallConfirmation(null);
     return windowsPackageInstall
       ? "Windows 已确认 Codex 安装完成。"
-      : "Codex 安装完成，会话与配置已保留。";
+      : expected.reinstall
+        ? "Codex 重新安装完成。"
+        : "Codex 安装完成，会话与配置已保留。";
   }
   async function cancelOperation() {
     const operationId = status?.operationId;
@@ -634,16 +846,17 @@ export function CodexDesktopPanel({
         "verifying_application",
       ].includes(phase),
     );
-  const confirmationOpen = !!installConfirmation || !!restorePoint;
   const checkedTarget = useRef<string>();
   useEffect(() => {
     if (
       !onInstalled ||
       !desktop ||
+      operationKind === "recover" ||
+      (mac && requiresVersionCheck) ||
       active ||
       confirmationOpen ||
-      !detection.isSuccess ||
-      detection.isFetching ||
+      (!windowsPackageInstall &&
+        (!detection.isSuccess || detection.isFetching)) ||
       !local.isSuccess ||
       local.isFetching ||
       local.data.recoveryRequired
@@ -652,10 +865,17 @@ export function CodexDesktopPanel({
     const key = JSON.stringify([source, targetPath]);
     if (checkedTarget.current === key) return;
     checkedTarget.current = key;
-    if (!release && !releaseQuery.isFetching) void run(check);
+    if (!release && !releaseQuery.isFetching) {
+      if (windowsPackageInstall) void releaseQuery.refetch();
+      else void run(check, "check");
+    }
   }, [
     !!onInstalled,
+    windowsPackageInstall,
     desktop,
+    operationKind,
+    mac,
+    requiresVersionCheck,
     active,
     confirmationOpen,
     detection.isSuccess,
@@ -679,7 +899,7 @@ export function CodexDesktopPanel({
           重试读取进度
         </button>
       )}
-      {active && (
+      {active && !repairing && (
         <button
           type="button"
           disabled={!canCancel || cancelRequested === status?.operationId}
@@ -698,9 +918,14 @@ export function CodexDesktopPanel({
     <button
       type="button"
       className="primary"
-      disabled={active || confirmationOpen || !canInstall}
+      disabled={
+        active ||
+        confirmationOpen ||
+        releaseQuery.isFetching ||
+        !(canInstall || canReinstall)
+      }
       onClick={() => {
-        if (!canInstall || !local.data) return;
+        if (!(canInstall || canReinstall) || !local.data) return;
         setFailed(false);
         setMessage("");
         setInstallConfirmation({
@@ -711,15 +936,18 @@ export function CodexDesktopPanel({
           installedBuild: local.data.installedBuild,
           actualSource: release.actualSource ?? source,
           githubMirror: release.githubMirror,
+          reinstall: canReinstall,
         });
       }}
     >
       <Download size={14} aria-hidden="true" />
       {systemInstall
         ? "打开 Microsoft Store"
-        : local.data?.installedBuild
-          ? "更新 Codex"
-          : "下载并安装"}
+        : reinstall
+          ? "重新安装"
+          : local.data?.installedBuild != null
+            ? "更新 Codex"
+            : "下载并安装"}
     </button>
   );
   return (
@@ -744,10 +972,7 @@ export function CodexDesktopPanel({
           <button
             type="button"
             hidden={!!onInstalled}
-            onClick={() => {
-              void detection.refetch();
-              void local.refetch();
-            }}
+            onClick={refreshInstallation}
             disabled={
               !desktop ||
               detection.isFetching ||
@@ -766,15 +991,20 @@ export function CodexDesktopPanel({
         <div className="osir-desktop-current" aria-label="当前版本">
           <span className="osir-desktop-note">当前安装版本</span>
           <strong>
-            {local.isError
-              ? "暂不可用"
-              : local.data?.installedBuild
+            {recoveryRequired
+              ? "待恢复"
+              : local.data?.installedBuild != null &&
+                  (!local.isError || windowsPackageInstall)
                 ? selectedVersion
                   ? `${selectedVersion} · 构建 ${local.data.installedBuild}`
                   : `构建 ${local.data.installedBuild}`
-                : local.isPending && desktop
-                  ? "正在读取…"
-                  : "尚未安装"}
+                : windowsPackageInstall && selectedVersion
+                  ? selectedVersion
+                  : local.isPending && desktop
+                    ? "正在读取…"
+                    : local.isError || windowsVersionUnknown
+                      ? "暂不可用"
+                      : "尚未安装"}
           </strong>
           <p role="status" className="osir-desktop-note">
             {label}
@@ -830,6 +1060,26 @@ export function CodexDesktopPanel({
       )}
       {desktop && (
         <>
+          {showRecovery && (
+            <div className="osir-desktop-recovery" role="alert">
+              <p>
+                {failed && operationKind === "recover"
+                  ? message
+                  : recoveryRequired
+                    ? "存在未完成的安装。请先保存工作并退出 Codex，再恢复安装。"
+                    : "此位置有安装记录。请先保存工作并退出 Codex，再尝试恢复。"}
+              </p>
+              <button
+                type="button"
+                disabled={active || confirmationOpen}
+                onClick={() => void run(recover, "recover")}
+              >
+                <RotateCcw size={14} aria-hidden="true" />
+                恢复未完成的安装
+              </button>
+            </div>
+          )}
+          {prioritizeFeedback && operationFeedback}
           {release && (
             <div className="osir-desktop-release" aria-label="更新检查结果">
               <strong>
@@ -847,9 +1097,11 @@ export function CodexDesktopPanel({
                     ? "安装状态已变化，请重新检查更新。"
                     : local.data?.updateBlockedReason
                       ? local.data.updateBlockedReason
-                      : release.release.build <= installedBuild
-                        ? "已是最新版本。"
-                        : "请先核对本地安装状态。"}
+                      : release.release.build < installedBuild
+                        ? "可下载版本低于当前版本。"
+                        : release.release.build <= installedBuild
+                          ? "已是最新版本。"
+                          : "请先核对本地安装状态。"}
                 </p>
               )}
             </div>
@@ -858,15 +1110,70 @@ export function CodexDesktopPanel({
             <button
               type="button"
               aria-label="检查可安装版本"
-              disabled={active || confirmationOpen}
-              onClick={() => void run(check)}
+              disabled={
+                active ||
+                confirmationOpen ||
+                recoveryRequired ||
+                releaseQuery.isFetching
+              }
+              onClick={
+                windowsPackageInstall
+                  ? checkWindowsRelease
+                  : () => void run(check, "check")
+              }
             >
               <RefreshCw size={14} aria-hidden="true" />
-              检查更新
+              {checking || (windowsPackageInstall && releaseQuery.isFetching)
+                ? "正在检查更新…"
+                : releaseQuery.isError
+                  ? "重试检查更新"
+                  : mac && requiresVersionCheck
+                    ? "重新检查版本"
+                    : "检查更新"}
             </button>
             {setupFooter
               ? createPortal(installButton, setupFooter)
               : installButton}
+            {canRepair && (
+              <button
+                type="button"
+                ref={repairButton}
+                disabled={
+                  active ||
+                  confirmationOpen ||
+                  local.isError ||
+                  local.isFetching
+                }
+                onClick={() => {
+                  if (!local.data || local.data.installedBuild === null) return;
+                  setRepairConfirmation({
+                    targetPath: local.data.targetPath,
+                    installedBuild: local.data.installedBuild,
+                  });
+                }}
+              >
+                <RotateCcw size={14} aria-hidden="true" />
+                修复 Codex
+              </button>
+            )}
+            {windowsPackageInstall && (
+              <button
+                type="button"
+                disabled={active || confirmationOpen}
+                onClick={() => void run(openStore)}
+              >
+                打开 Microsoft Store
+              </button>
+            )}
+            {showMacDownload && (
+              <button
+                type="button"
+                disabled={active || confirmationOpen}
+                onClick={() => void run(openMacDownload)}
+              >
+                打开官方下载页
+              </button>
+            )}
             {!onInstalled && (
               <ToolLaunchButton
                 tool="codex"
@@ -877,6 +1184,8 @@ export function CodexDesktopPanel({
                   confirmationOpen ||
                   tools.isError ||
                   tools.isPending ||
+                  (windowsPackageInstall && repairRecommended) ||
+                  (mac && (local.isPending || local.isError)) ||
                   local.data?.recoveryRequired === true
                 }
               />
@@ -888,28 +1197,24 @@ export function CodexDesktopPanel({
             </p>
           )}
           {local.isError && !local.isFetching && !active && (
-            <p role="alert">本地安装状态不可用，请刷新或恢复未完成的安装。</p>
-          )}
-          {local.data?.recoveryRequired && (
-            <div className="osir-desktop-recovery" role="alert">
-              <p>存在未完成的安装，请先恢复后再更新或打开。</p>
-              <button
-                type="button"
-                disabled={active || confirmationOpen}
-                onClick={() => void run(recover)}
-              >
-                <RotateCcw size={14} aria-hidden="true" />
-                恢复未完成的安装
-              </button>
-            </div>
-          )}
-          {message && (
-            <p
-              role={failed ? "alert" : "status"}
-              className="osir-desktop-feedback"
-            >
-              {message}
+            <p role="alert">
+              {windowsPackageInstall
+                ? "暂时无法读取本地安装状态，请重新检测，或在 Microsoft Store 查看。"
+                : "本地安装状态不可用，请重新检测或选择其他安装位置。"}
             </p>
+          )}
+          {!prioritizeFeedback && operationFeedback}
+          {windowsPackageInstall &&
+            !local.isError &&
+            (repairRecommended || local.data?.recoveryRequired) && (
+              <p role="alert">
+                {canRepair
+                  ? "Codex 的启动入口异常，可尝试修复。"
+                  : "Codex 安装需要检查。请重新检测，或在 Microsoft Store 查看。"}
+              </p>
+            )}
+          {windowsPackageInstall && releaseQuery.isError && !active && (
+            <p role="alert">{connectionError(releaseQuery.error)}</p>
           )}
           {showProgress && (
             <section className="osir-desktop-operation" aria-label="安装阶段">
@@ -991,7 +1296,7 @@ export function CodexDesktopPanel({
                     setupFooter,
                   )
                 : progressActions}
-              {active && !canCancel && (
+              {active && !repairing && !canCancel && (
                 <p className="osir-desktop-note">
                   {currentPhase === "applying"
                     ? "应用更改期间不能取消，请保持客户端打开。"
@@ -1031,15 +1336,19 @@ export function CodexDesktopPanel({
                       ? "正在校验…"
                       : local.isError
                         ? "暂不可用，请刷新本地状态"
-                        : local.data?.recoveryRequired
-                          ? "存在未完成安装，请先恢复"
-                          : local.data?.installedBuild
-                            ? systemInstall
-                              ? `已检测到系统安装 · 版本 ${selectedVersion || "未知"}`
-                              : windowsPackageInstall
-                                ? `已检测到 Windows 安装 · 版本 ${selectedVersion || "未知"}`
-                                : `上次校验通过 · 构建 ${local.data.installedBuild}`
-                            : "所选目录尚未安装"}
+                        : windowsPackageInstall && repairRecommended
+                          ? "启动入口异常，可尝试修复"
+                          : local.data?.recoveryRequired
+                            ? "存在未完成安装，请先恢复"
+                            : local.data?.installedBuild
+                              ? systemInstall
+                                ? `已检测到系统安装 · 版本 ${selectedVersion || "未知"}`
+                                : windowsPackageInstall
+                                  ? `已检测到 Windows 安装 · 版本 ${selectedVersion || "未知"}`
+                                  : `上次校验通过 · 构建 ${local.data.installedBuild}`
+                              : windowsVersionUnknown
+                                ? "暂不能确定安装状态"
+                                : "所选目录尚未安装"}
                   </dd>
                 </div>
                 <div>
@@ -1066,11 +1375,11 @@ export function CodexDesktopPanel({
                 外部安装或更新后，请重新检测。
               </p>
               <div className="osir-desktop-actions">
-                {!windowsPackageInstall && !local.data?.recoveryRequired && (
+                {!windowsPackageInstall && !showRecovery && (
                   <button
                     type="button"
                     disabled={active || confirmationOpen}
-                    onClick={() => void run(recover)}
+                    onClick={() => void run(recover, "recover")}
                   >
                     <RotateCcw size={14} aria-hidden="true" />
                     恢复未完成的安装
@@ -1171,18 +1480,28 @@ export function CodexDesktopPanel({
             title={
               systemInstall
                 ? "打开 Microsoft Store"
-                : local.data?.installedBuild
-                  ? "更新 Codex"
-                  : "安装 Codex"
+                : installConfirmation?.reinstall
+                  ? "重新安装 Codex"
+                  : installConfirmation?.installedBuild
+                    ? "更新 Codex"
+                    : "安装 Codex"
             }
             message={
               systemInstall
                 ? "安装和更新由 Microsoft Store 完成，完成后请返回重新检测。"
                 : windowsPackageInstall
-                  ? `将从${installConfirmation?.githubMirror ? "GitHub 镜像" : installConfirmation?.actualSource === "osir_mirror" ? "OSIR 下载源" : "官方源"}下载并验证约 ${Math.ceil((release?.release.fullSize ?? 0) / 1_000_000)} MB 的安装包，再由 Windows 为当前用户安装或更新 Codex。请先退出 Codex。${failed && message ? "\n" + message : ""}`
-                  : `将从${installConfirmation ? CODEX_INSTALL_SOURCES[installConfirmation.actualSource] : ""}下载 ${installConfirmation?.version ?? ""}（构建 ${installConfirmation?.build ?? ""}），安装至 ${installConfirmation?.targetPath ?? ""}。请先保存工作并退出 Codex。更新前会备份现有版本，保留会话与配置。${failed && message ? "\n" + message : ""}`
+                  ? `将从${installConfirmation?.githubMirror ? "GitHub 镜像" : installConfirmation?.actualSource === "osir_mirror" ? "OSIR 下载源" : "官方源"}下载并验证约 ${Math.ceil((release?.release.fullSize ?? 0) / 1_000_000)} MB 的安装包，再由 Windows 为当前用户安装或更新 Codex。请先保存工作并退出 Codex。${failed && message ? "\n" + message : ""}`
+                  : installConfirmation?.reinstall
+                    ? `将从${CODEX_INSTALL_SOURCES[installConfirmation.actualSource]}下载 ${installConfirmation.version}（构建 ${installConfirmation.build}），安装至 ${installConfirmation.targetPath}。请先保存工作并退出 Codex。`
+                    : `将从${installConfirmation ? CODEX_INSTALL_SOURCES[installConfirmation.actualSource] : ""}下载 ${installConfirmation?.version ?? ""}（构建 ${installConfirmation?.build ?? ""}），安装至 ${installConfirmation?.targetPath ?? ""}。请先保存工作并退出 Codex。更新前会备份现有版本，保留会话与配置。${failed && message ? "\n" + message : ""}`
             }
-            confirmText={systemInstall ? "打开商店" : "确认安装"}
+            confirmText={
+              systemInstall
+                ? "打开商店"
+                : installConfirmation?.reinstall
+                  ? "确认重新安装"
+                  : "确认安装"
+            }
             cancelText="取消"
             variant="info"
             pending={active}
@@ -1192,6 +1511,29 @@ export function CodexDesktopPanel({
               const expected = installConfirmation;
               setInstallConfirmation(null);
               void run(() => install(expected), "install");
+            }}
+          />
+          <ConfirmDialog
+            className="osir-tool-update-dialog"
+            isOpen={repairConfirmation !== null}
+            title="修复 Codex"
+            message="请先保存工作并退出 Codex。"
+            confirmText="确认修复"
+            cancelText="取消"
+            variant="info"
+            pending={active}
+            onCloseAutoFocus={(event) => {
+              if (repairButton.current && !repairButton.current.disabled) {
+                event.preventDefault();
+                repairButton.current?.focus();
+              }
+            }}
+            onCancel={() => setRepairConfirmation(null)}
+            onConfirm={() => {
+              if (!repairConfirmation || active) return;
+              const expected = repairConfirmation;
+              setRepairConfirmation(null);
+              void run(() => repair(expected), "repair");
             }}
           />
           <ConfirmDialog

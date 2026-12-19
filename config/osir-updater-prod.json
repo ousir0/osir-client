@@ -4,5 +4,5 @@
   "pubkey": "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IDhGMzkyQUZBNzAwQ0VEQzcKUldUSDdReHcraW81anhGajdiVzVzMnBaRXFsdUx6bHJhNjFDWVprckFYR0JRRkVBUm5EWGlUSW0K",
   "endpoint": "https://osirclaw.com/api/v1/osir-client/updater/prod.json",
   "downloadBaseUrl": "https://osirclaw.com/client-release/",
-  "notes": "修复账户登录状态卡住后，密钥和分组反复刷新失败的问题。需要重新登录时，客户端会提示重新授权。"
+  "notes": "修复部分 Windows 电脑无法识别已安装的 Codex 的问题，支持在工具管理中修复当前安装。Mac 上可重新安装与下载源版本一致的 Codex，并在安装中断后从快速配置中恢复。修复 Windows 和 Mac 上部分命令行工具漏检、更新到错误目录的问题。下载 Codex 时遇到短暂中断，客户端会自动重试并在条件允许时续传。"
 }

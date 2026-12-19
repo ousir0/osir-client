@@ -604,6 +604,14 @@ where
             }
             Err(error) => return Err(error),
         };
+        if matches!(response.status().as_u16(), 408 | 500 | 502 | 503 | 504)
+            && !response.headers().contains_key(header::RETRY_AFTER)
+            && budget.remaining()
+        {
+            drop(response);
+            retry_transport(budget, cancel).await?;
+            continue;
+        }
         let start = artifact_offset(&response, size, expected)?;
         if start == 0 && size > 0 {
             // A server may ignore Range. A validated 200 replaces the partial

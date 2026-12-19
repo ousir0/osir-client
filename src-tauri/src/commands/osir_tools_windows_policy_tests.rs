@@ -277,3 +277,49 @@ fn workbuddy_user_install_is_identified_by_the_signed_launcher() {
     item.app_id = Some("App".into());
     assert!(item.validate("workbuddy").is_err());
 }
+
+#[test]
+fn registered_codex_survives_missing_entry_without_enabling_launch() {
+    let name = "OpenAI.Codex_26.1027.3384.0_x64__2p2nqsd0c76g0";
+    let root = format!(r"D:\WindowsApps\{name}");
+    let manifest = r#"<Package xmlns="urn:test">
+      <Identity Name="OpenAI.Codex" Publisher="CN=50BDFD77-8903-4850-9FFE-6E8522F64D5B" Version="26.1027.3384.0" ProcessorArchitecture="x64"/>
+      <Applications><Application Id="App" Executable="app\Codex.exe">
+      <Extensions><Protocol Name="codex"/></Extensions></Application>
+      <Application Id="Command" Executable="app\resources\codex.exe"/></Applications>
+    </Package>"#;
+    let registration = CodexRegistration::from_package(name, root.clone()).unwrap();
+    assert_eq!(registration.version, "26.1027.3384.0");
+    assert!(registration.entry.is_none());
+    let entry = registration.manifest_entry(manifest).unwrap();
+    assert_eq!(entry.executable, format!(r"{root}\app\Codex.exe"));
+    assert!(entry.protocol);
+    assert!(registration
+        .manifest_entry(&manifest.replace("Codex.exe", "ChatGPT.exe"))
+        .is_ok());
+    for invalid in [
+        manifest.replace("50BDFD77", "40BDFD77"),
+        manifest.replace("3384", "3385"),
+        manifest.replace("x64", "arm64"),
+        manifest.replace("OpenAI.Codex", "OpenAI.ChatGPT"),
+        manifest.replace("Id=\"App\"", "Id=\"Other\""),
+        manifest.replace("app\\Codex.exe", "app\\resources\\codex.exe"),
+        manifest.replace(
+            "</Applications>",
+            r#"<Application Id="App" Executable="app\Codex.exe"/></Applications>"#,
+        ),
+    ] {
+        assert!(registration.manifest_entry(&invalid).is_err());
+    }
+    assert!(
+        CodexRegistration::from_package(&name.replace("2p2nqsd0c76g0", "other"), root.clone())
+            .is_err()
+    );
+    assert!(CodexRegistration::from_package(name, format!(r"{root}\..\other")).is_err());
+    assert!(registration
+        .confirm(Some(&root), Some(version_number("26.1027.3384.0").unwrap()))
+        .is_ok());
+    assert!(registration.confirm(Some(&root), None).is_err());
+    assert!(registration.confirm(None, Some(1)).is_err());
+    assert!(registration.confirm(Some(&root), Some(1)).is_err());
+}

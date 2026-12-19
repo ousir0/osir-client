@@ -18,6 +18,11 @@ on:
         required: true
         default: true
         type: boolean
+      verify_codex_upgrade:
+        description: Test installed Codex, local repair and upgrade on the disposable Windows runner
+        required: false
+        default: false
+        type: boolean
       backup_preflight_only:
         description: Run only the fast native Windows path and ACL gate
         required: true
@@ -78,7 +83,8 @@ jobs:
     needs: windows-backup-preflight
     if: ${{ !inputs.backup_preflight_only && !inputs.acceptance_only }}
     name: Windows x64 NSIS and packaged lifecycle
-    runs-on: windows-2022
+    # Use the same Windows image as the real Store deployment acceptance.
+    runs-on: ${{ inputs.verify_codex_upgrade && 'windows-2025' || 'windows-2022' }}
     timeout-minutes: 120
     defaults:
       run:
@@ -139,7 +145,7 @@ jobs:
         uses: Swatinem/rust-cache@779680da715d629ac1d338a641029a2f4372abb5 # v2.8.2
         with:
           prefix-key: osir-native-v1
-          key: windows-2022-x64-${{ inputs.channel }}
+          key: ${{ inputs.verify_codex_upgrade && 'windows-2025' || 'windows-2022' }}-x64-${{ inputs.channel }}
           env-vars: CARGO CC CFLAGS CXX CMAKE RUST ImageOS ImageVersion
           workspaces: src-tauri -> target
           cache-bin: false
@@ -159,6 +165,8 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw 'Windows backup lifecycle tests failed' }
           cargo test --release --locked --target x86_64-pc-windows-msvc --manifest-path src-tauri/Cargo.toml --lib tool_lifecycle_windows -- --test-threads=1
           if ($LASTEXITCODE -ne 0) { throw 'Windows CLI runtime repair tests failed' }
+          cargo test --release --locked --target x86_64-pc-windows-msvc --manifest-path src-tauri/Cargo.toml --lib windows_cli_ -- --test-threads=1
+          if ($LASTEXITCODE -ne 0) { throw 'Windows CLI discovery tests failed' }
 
       - name: Verify existing Codex package discovery and installer identity fixtures
         run: |
@@ -170,6 +178,17 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw 'Windows Codex package identity tests failed' }
           cargo test --release --locked --target x86_64-pc-windows-msvc --manifest-path src-tauri/Cargo.toml --lib services::osir::windows_codex_download::tests -- --test-threads=1
           if ($LASTEXITCODE -ne 0) { throw 'Windows Codex download and cancellation tests failed' }
+          cargo test --release --locked --target x86_64-pc-windows-msvc --manifest-path src-tauri/Cargo.toml --lib windows_installer::tests::deployment_errors -- --test-threads=1
+          if ($LASTEXITCODE -ne 0) { throw 'Windows deployment recovery checks failed' }
+      - name: Verify a registered Codex installation, local repair and upgrade
+        if: inputs.verify_codex_upgrade
+        shell: pwsh
+        env:
+          OSIR_DISPOSABLE_CODEX_QA: "1"
+        run: |
+          $result = cargo test --release --locked --target x86_64-pc-windows-msvc --manifest-path src-tauri/Cargo.toml --lib disposable_codex_install_repair_upgrade -- --ignored --nocapture --test-threads=1 | Out-String
+          Write-Host $result
+          if ($LASTEXITCODE -ne 0 -or $result -notmatch '1 passed; 0 failed') { throw 'Real Codex installation and repair verification failed' }
 
       - name: Verify provider switching, credential recovery and update ownership
         run: |
@@ -407,6 +426,16 @@ jobs:
 
       - name: Check Intel packaging configuration
         run: node scripts/osir-build-macos-ci.mjs "$OSIR_CHANNEL" --check
+
+      - name: Verify Intel desktop and CLI detection and recovery
+        timeout-minutes: 90
+        run: |
+          set -euo pipefail
+          for filter in mac_desktop_ macos_cli_ selected_target_is_exact; do
+            log="$RUNNER_TEMP/osir-native-$filter.log"
+            cargo test --release --locked --target x86_64-apple-darwin --manifest-path src-tauri/Cargo.toml --lib "$filter" -- --test-threads=1 2>&1 | tee "$log"
+            grep -Eq 'test result: ok[.] [1-9][0-9]* passed;' "$log"
+          done
 
       - name: Build embedded Intel application without signing credentials
         timeout-minutes: 180

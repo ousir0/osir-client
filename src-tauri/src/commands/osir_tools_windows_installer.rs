@@ -80,8 +80,26 @@ impl Installer {
         app: &tauri::AppHandle,
         action: &str,
         target: Option<&str>,
+        expected_build: Option<u64>,
     ) -> Result<Value, String> {
-        let (target, installed) = selected(target).await?;
+        if action == "store" {
+            use tauri_plugin_opener::OpenerExt;
+            app.opener()
+                .open_url(support::STORE_URL, None::<String>)
+                .map_err(|_| "无法打开 Microsoft Store，请在商店中搜索 Codex")?;
+            return Ok(json!({"step":"system_install_requested","installed":false}));
+        }
+        if action == "repair" {
+            if crate::distribution::is_isolated() {
+                return Err("请在正式版中修复 Codex".into());
+            }
+            return self.repair(target, expected_build).await;
+        }
+        let current = support::registered_codex().await?;
+        let (target, installed) = selection(
+            current.as_ref(),
+            if action == "inspect" { None } else { target },
+        )?;
         match action {
             "inspect" => (),
             "launch" => {
@@ -98,6 +116,9 @@ impl Installer {
         Ok(json!({
             "targetPath":target,
             "installedBuild":installed,
+            "installedVersion":current.as_ref().map(|p| p.version.as_str()),
+            "canRepair":current.is_some() && !crate::distribution::is_isolated(),
+            "repairRecommended":current.as_ref().is_some_and(|p| p.entry.is_none()),
             "restorePoints":[],
             "recoveryRequired":false,
             "updateBlockedReason":null,
@@ -105,6 +126,45 @@ impl Installer {
             "installMethod":"windows_msix",
             "supportsAppBackup":false
         }))
+    }
+
+    async fn repair(
+        &self,
+        target: Option<&str>,
+        expected_build: Option<u64>,
+    ) -> Result<Value, String> {
+        let _guard = windows::guard()?;
+        let operation = self.operations.start()?;
+        let current = support::registered_codex()
+            .await?
+            .ok_or("未检测到已安装的 Codex，请先安装")?;
+        current.confirm(target, expected_build)?;
+        ensure_closed(&current.root)?;
+        *self.checked.lock().map_err(|_| "安装状态不可用")? = None;
+        operation.phase("applying")?;
+        let root = support::ps_literal(&current.root);
+        let version = support::ps_literal(&current.version);
+        // Re-read the Store registration in the deployment process. Never
+        // register a manifest path supplied by the renderer.
+        let script = format!(
+            r#"
+$packages = @(Get-AppxPackage -Name '{identity}' -ErrorAction Stop | Where-Object {{
+    $_.PackageFamilyName -eq '{family}' -and $_.Publisher -eq '{publisher}' -and
+    $_.SignatureKind -eq 'Store' -and [string]$_.Version -eq {version} -and
+    $_.InstallLocation -eq {root}
+}})
+if ($packages.Count -ne 1) {{ throw 'registration changed' }}
+$manifest = Join-Path $packages[0].InstallLocation 'AppxManifest.xml'
+Add-AppxPackage -Register $manifest -DisableDevelopmentMode -ErrorAction Stop
+"#,
+            identity = package::PACKAGE_IDENTITY,
+            family = package::PACKAGE_FAMILY,
+            publisher = package::PACKAGE_PUBLISHER
+        );
+        deploy(&script).await?;
+        let repaired = verified_installation(&current.version).await?;
+        repaired.confirm(target, expected_build)?;
+        Ok(json!({"step":"completed","installed":true,"build":expected_build}))
     }
 
     pub async fn install(
@@ -157,8 +217,8 @@ impl Installer {
         {
             return Err("版本或安装状态已变化，请重新检查".into());
         }
-        if windows::codex_running().await? {
-            return Err("请先退出 Codex，再执行安装或更新".into());
+        if current_build.is_some() {
+            ensure_closed(&current_target)?;
         }
 
         let client = http_client(transfer::transfer_timeout(plan.release.size))?;
@@ -196,11 +256,26 @@ impl Installer {
         operation.phase("verifying_application")?;
         verify_authenticode(package_file.path()).await?;
 
-        operation.phase("applying")?;
-        install_msix(package_file.path(), &plan.release.package_version).await?;
-        let entries = support::discover("codex").await?;
-        if entries.len() != 1 || entries[0].version != plan.release.package_version {
-            return Err("Windows 未确认已安装目标 Codex 版本，请重新检测安装状态".into());
+        // A simultaneous Store update may have installed this exact version.
+        let current = support::registered_codex().await?;
+        let already_installed = current
+            .as_ref()
+            .is_some_and(|p| p.version == plan.release.package_version && p.entry.is_some());
+        if !already_installed {
+            let (path, build) = selection(current.as_ref(), Some(&current_target))?;
+            if build != current_build {
+                return Err("下载期间 Codex 版本已变化，请重新检查更新".into());
+            }
+            if build.is_some() {
+                ensure_closed(&path)?;
+            }
+            operation.phase("applying")?;
+            let path = support::ps_literal(&package_file.path().to_string_lossy());
+            let deployment =
+                deploy(&format!("Add-AppxPackage -Path {path} -ErrorAction Stop")).await;
+            if let Err(error) = verified_installation(&plan.release.package_version).await {
+                return Err(deployment.err().unwrap_or(error));
+            }
         }
         *self.checked.lock().map_err(|_| "安装状态不可用")? = None;
         Ok(json!({
@@ -362,27 +437,62 @@ $sig = Get-AuthenticodeSignature -LiteralPath {path}
     }
 }
 
-async fn install_msix(path: &std::path::Path, expected_version: &str) -> Result<(), String> {
-    let path = support::ps_literal(&path.to_string_lossy());
-    let version = support::ps_literal(expected_version);
-    let publisher = support::ps_literal(package::PACKAGE_PUBLISHER);
-    let script = format!(
-        r#"
-Add-AppxPackage -Path {path} -ErrorAction Stop
-$matches = @(Get-AppxPackage -Name '{identity}' -ErrorAction Stop | Where-Object {{ [string]$_.Version -eq {version} -and [string]$_.Publisher -eq {publisher} }})
-if ($matches.Count -ne 1) {{ throw 'installed package identity mismatch' }}
-@{{ name = [string]$matches[0].Name; version = [string]$matches[0].Version; publisher = [string]$matches[0].Publisher }} | ConvertTo-Json -Compress
-"#,
-        identity = package::PACKAGE_IDENTITY,
-    );
-    let result = support::powershell(&script, Duration::from_secs(10 * 60)).await?;
-    if result.get("name").and_then(Value::as_str) != Some(package::PACKAGE_IDENTITY)
-        || result.get("version").and_then(Value::as_str) != Some(expected_version)
-        || result.get("publisher").and_then(Value::as_str) != Some(package::PACKAGE_PUBLISHER)
-    {
-        return Err("Windows 未确认已安装目标 Codex 版本，请重新检测安装状态".into());
+fn ensure_closed(root: &str) -> Result<(), String> {
+    if windows::codex_running(root)? {
+        return Err("请保存工作并退出 Codex，再重试安装或修复".into());
     }
     Ok(())
+}
+
+async fn deploy(command: &str) -> Result<(), String> {
+    // Only return a known error code. Deployment diagnostics can contain
+    // user paths, account identifiers and unrelated package names.
+    let script = format!(
+        r#"
+try {{
+    {command}
+    'true'
+}} catch {{
+    $detail = [string]$_.Exception.Message + ' ' + [string]$_.FullyQualifiedErrorId
+    $code = [regex]::Match($detail, '(?i)0x(80073D02|80073D06|80073CFB|80073CF3|80073CFD|80073CF4|80070070|80070005|80073CFF|80073D01|80070020)\b')
+    if ($code.Success) {{ $code.Value | ConvertTo-Json -Compress }} else {{ 'false' }}
+}}
+"#
+    );
+    let report = support::powershell(&script, Duration::from_secs(600)).await?;
+    if report == true {
+        return Ok(());
+    }
+    Err(match report
+        .as_str()
+        .unwrap_or_default()
+        .to_ascii_uppercase()
+        .as_str()
+    {
+        "0X80073D02" | "0X80070020" => "Codex 文件正在使用，请保存工作、退出 Codex 后重试",
+        "0X80073D06" | "0X80073CFB" => "已存在相同或更新版本，请重新检测。如仍无法打开，请选择修复",
+        "0X80073CF3" | "0X80073CFD" => {
+            "请通过 Microsoft Store 更新 Codex 和所需组件，并检查 Windows 更新"
+        }
+        "0X80073CF4" | "0X80070070" => "磁盘空间不足，请清理系统盘和应用所在磁盘后重试",
+        "0X80070005" | "0X80073CFF" | "0X80073D01" => {
+            "Windows 限制了安装，请尝试 Microsoft Store 或联系设备管理员"
+        }
+        _ => "Windows 未完成安装，请重新检测后重试，或通过 Microsoft Store 更新 Codex",
+    }
+    .into())
+}
+
+async fn verified_installation(version: &str) -> Result<support::CodexRegistration, String> {
+    for delay in [0, 400, 1200] {
+        tokio::time::sleep(Duration::from_millis(delay)).await;
+        if let Ok(Some(current)) = support::registered_codex().await {
+            if current.version == version && current.entry.is_some() {
+                return Ok(current);
+            }
+        }
+    }
+    Err("暂时无法确认 Codex 安装结果，请重新检测。若仍无法打开，请在 Microsoft Store 中更新".into())
 }
 
 async fn fetch_text(url: &str, max_bytes: usize) -> Result<String, String> {
@@ -455,11 +565,14 @@ fn http_client(timeout: Duration) -> Result<reqwest::Client, String> {
 }
 
 async fn selected(target: Option<&str>) -> Result<(String, Option<u64>), String> {
-    let entries = support::discover("codex").await?;
-    if entries.len() > 1 {
-        return Err("检测到多个 Codex 注册版本，请先在 Windows 应用设置中确认安装".into());
-    }
-    let entry = entries.first();
+    let registration = support::registered_codex().await?;
+    selection(registration.as_ref(), target)
+}
+
+fn selection(
+    entry: Option<&support::CodexRegistration>,
+    target: Option<&str>,
+) -> Result<(String, Option<u64>), String> {
     let actual = entry
         .map(|entry| entry.root.clone())
         .unwrap_or_else(|| "Windows 当前用户应用包".into());
@@ -483,4 +596,102 @@ fn format_package_name(release: &package::PackageRelease, architecture: &str) ->
 
 fn sha256(bytes: &[u8]) -> String {
     format!("{:x}", Sha256::digest(bytes))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn deployment_errors_are_actionable_and_exclude_diagnostics() {
+        for (code, advice) in [
+            ("0x80073D02", "退出"),
+            ("0x80073d06", "重新检测"),
+            ("0x80073cf3", "所需组件"),
+            ("0x80070070", "磁盘空间"),
+            ("0x80070005", "管理员"),
+            ("0xFFFFFFFF", "Microsoft Store"),
+        ] {
+            let error = deploy(&format!("throw 'private-fixture {code}'"))
+                .await
+                .unwrap_err();
+            assert!(error.contains(advice), "{error}");
+            assert!(!error.contains("private-fixture"));
+        }
+    }
+
+    #[tokio::test]
+    #[ignore = "Only on a newly provisioned GitHub-hosted Windows runner with explicit opt-in"]
+    async fn disposable_codex_install_repair_upgrade() {
+        assert_eq!(
+            std::env::var("RUNNER_ENVIRONMENT").as_deref(),
+            Ok("github-hosted")
+        );
+        assert_eq!(
+            std::env::var("GITHUB_REPOSITORY").as_deref(),
+            Ok("ousir0/osir-client")
+        );
+        assert_eq!(
+            std::env::var("OSIR_DISPOSABLE_CODEX_QA").as_deref(),
+            Ok("1")
+        );
+        assert!(support::registered_codex().await.unwrap().is_none());
+        let installer = Installer::default();
+        let config_home = tempfile::tempdir().unwrap();
+        std::env::set_var("CC_SWITCH_TEST_HOME", config_home.path());
+        let codex_home = config_home.path().join(".codex");
+        std::fs::create_dir(&codex_home).unwrap();
+        std::env::set_var("CODEX_HOME", &codex_home);
+        let config = codex_home.join("config.toml");
+        assert_eq!(crate::codex_config::get_codex_config_path(), config);
+        let old_config = b"model = 'legacy'\r\n[mcp_servers.test]\r\ncommand = 'fixture'\r\n";
+        std::fs::write(&config, old_config).unwrap();
+
+        for source in [InstallSource::OsirMirror, InstallSource::Official] {
+            let check = installer.check(source, None).await.unwrap();
+            let target = check["targetPath"].as_str().unwrap().to_owned();
+            let build = check["release"]["build"].as_u64().unwrap();
+            let previous = check["installedBuild"].as_u64();
+            assert!(build > previous.unwrap_or(0));
+            let op = installer.operations.start().unwrap();
+            let result = installer
+                .install_checked(source, build, Some(target), previous, Some(source), &op)
+                .await
+                .unwrap();
+            assert_eq!(result["installed"], true);
+            drop(op);
+            let detected = support::registered_codex().await.unwrap().unwrap();
+            assert!(detected.entry.is_some());
+            assert_eq!(
+                detected.version,
+                check["release"]["version"].as_str().unwrap()
+            );
+            assert_eq!(
+                windows::desktop_detection()
+                    .await
+                    .unwrap()
+                    .installations
+                    .len(),
+                1
+            );
+            assert_eq!(std::fs::read(&config).unwrap(), old_config);
+            eprintln!(
+                "Verified registered Codex {} after deployment, previous build {previous:?}",
+                detected.version
+            );
+            if previous.is_none() {
+                assert!(installer
+                    .repair(Some(&detected.root), Some(build - 1))
+                    .await
+                    .is_err());
+                let repair = installer
+                    .repair(Some(&detected.root), Some(build))
+                    .await
+                    .unwrap();
+                assert_eq!(repair["installed"], true);
+                assert_eq!(std::fs::read(&config).unwrap(), old_config);
+                eprintln!("Verified same-version repair and stale target rejection");
+            }
+        }
+    }
 }

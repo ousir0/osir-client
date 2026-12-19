@@ -218,7 +218,7 @@ impl InstallCoordinator {
         if !matches!(
             target.file_name().and_then(|s| s.to_str()),
             Some("Codex.app" | "ChatGPT.app")
-        ) || !matches!(target.parent(), Some(parent) if parent == Path::new("/Applications") || parent == home_apps)
+        ) || !matches!(target.parent(), Some(parent) if parent == Path::new("/Applications") || parent == home_apps || parent == self.0.base_root)
             || target
                 .parent()
                 .and_then(|p| p.canonicalize().ok())
@@ -425,13 +425,15 @@ impl InstallCoordinator {
         .map_err(|_| InstallError::Storage)?
     }
     pub async fn install(&self, source: Source, expected_build: u64) -> Result<InstallReport> {
-        self.install_expected(source, expected_build, None).await
+        self.install_expected(source, expected_build, None, false)
+            .await
     }
     pub async fn install_expected(
         &self,
         source: Source,
         expected_build: u64,
         expected: Option<(Option<u64>, Source)>,
+        reinstall: bool,
     ) -> Result<InstallReport> {
         let lease = self.lease()?;
         let this = self.clone();
@@ -450,7 +452,8 @@ impl InstallCoordinator {
             })
             .await
             .map_err(|_| InstallError::Storage)??;
-            if expected_build <= before.unwrap_or(0)
+            if !permitted_build(before, expected_build, reinstall)
+                || (reinstall && expected.is_none())
                 || expected.is_some_and(|(build, _)| build != before)
             {
                 return Err(InstallError::Changed);
@@ -458,7 +461,14 @@ impl InstallCoordinator {
             let plan = this
                 .0
                 .transport
-                .fetch_release(source, architecture, before.unwrap_or(0), &lease.token)
+                // Request the complete signed package for an explicitly confirmed
+                // reinstall. The checked source and exact build still bind this download.
+                .fetch_release(
+                    source,
+                    architecture,
+                    if reinstall { 0 } else { before.unwrap_or(0) },
+                    &lease.token,
+                )
                 .await?;
             if plan.metadata().build != expected_build || !plan.metadata().update_available {
                 return Err(InstallError::Changed);
@@ -479,9 +489,11 @@ impl InstallCoordinator {
                     || lease.phase("verifying_artifact"),
                 )
                 .await?;
-            tokio::task::spawn_blocking(move || install_verified(lease, verified, before))
-                .await
-                .map_err(|_| InstallError::Storage)?
+            tokio::task::spawn_blocking(move || {
+                install_verified(lease, verified, before, reinstall)
+            })
+            .await
+            .map_err(|_| InstallError::Storage)?
         })
         .await
         .map_err(|_| InstallError::Storage)?
@@ -756,10 +768,19 @@ fn not_running(app: &Path) -> Result<()> {
         Err(InstallError::Running)
     }
 }
+fn permitted_build(previous: Option<u64>, target: u64, reinstall: bool) -> bool {
+    if reinstall {
+        target != 0 && previous == Some(target)
+    } else {
+        target > previous.unwrap_or(0)
+    }
+}
+
 fn install_verified(
     lease: Lease,
     verified: VerifiedFile,
     previous: Option<u64>,
+    reinstall: bool,
 ) -> Result<InstallReport> {
     let root = lease.inner.root.clone();
     let mut backend = FsBackend::open_for_target(&root, &lease.inner.target)?;
@@ -767,7 +788,7 @@ fn install_verified(
     if installed(&lease.inner.target)? != previous {
         return Err(InstallError::Changed);
     }
-    if verified.build() <= previous.unwrap_or(0) {
+    if !permitted_build(previous, verified.build(), reinstall) {
         return Err(InstallError::Changed);
     }
     ensure_target_writable(&lease.inner.target)?;
@@ -797,7 +818,7 @@ fn install_verified(
     if installed(&lease.inner.target)? != previous {
         return Err(InstallError::Changed);
     }
-    if j.target_build <= previous.unwrap_or(0) {
+    if !permitted_build(previous, j.target_build, reinstall) {
         return Err(InstallError::Changed);
     }
     not_running(&j.install)?;
@@ -1203,6 +1224,20 @@ mod local_launch_tests {
     use super::*;
 
     #[test]
+    fn mac_desktop_reinstall_requires_exact_existing_build() {
+        assert!(permitted_build(Some(42), 42, true));
+        assert!(!permitted_build(None, 42, true));
+        assert!(!permitted_build(Some(0), 0, true));
+        assert!(!permitted_build(Some(42), 42, false));
+        assert!(!permitted_build(Some(41), 42, true));
+        for reinstall in [true, false] {
+            assert!(!permitted_build(Some(43), 42, reinstall));
+        }
+        assert!(permitted_build(Some(41), 42, false));
+        assert!(permitted_build(None, 42, false));
+    }
+
+    #[test]
     fn launch_requires_verified_installation_and_completed_recovery() {
         let mut report = empty_local_report(Path::new("/fixture/OSIR Codex/Codex.app"));
         assert!(matches!(
@@ -1242,6 +1277,14 @@ mod local_launch_tests {
             .is_err());
         assert!(coordinator
             .for_target(Some(&applications.join("Other.app").to_string_lossy()))
+            .is_err());
+        let renamed = root.join("ChatGPT.app");
+        fs::create_dir(&renamed).unwrap();
+        let managed = coordinator.for_target(renamed.to_str()).unwrap();
+        assert_eq!(managed.0.target, renamed);
+        assert_ne!(managed.0.root, root);
+        assert!(coordinator
+            .for_target(root.join("Other.app").to_str())
             .is_err());
         let selected = coordinator.for_target(target.to_str()).unwrap();
         initialize(&selected.0.root).unwrap();

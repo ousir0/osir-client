@@ -239,7 +239,8 @@ async fn refresh_runtime(app: &tauri::AppHandle, records: &mut [OsirToolDetectio
     #[cfg(target_os = "macos")]
     macos::refresh_runtime(app, records).await;
     #[cfg(target_os = "windows")]
-    windows::refresh_runtime(app, records).await;
+    // Windows reads process state with the same verified installation entries.
+    let _ = (app, records);
     #[cfg(not(any(target_os = "macos", target_os = "windows")))]
     {
         let _ = app;
@@ -250,6 +251,24 @@ async fn refresh_runtime(app: &tauri::AppHandle, records: &mut [OsirToolDetectio
 }
 
 async fn detect_cli(id: &'static str) -> OsirToolDetection {
+    #[cfg(target_os = "macos")]
+    let result = tokio::task::spawn_blocking(move || {
+        use super::misc::{macos_cli_version, ShellProbe};
+
+        let mut record = OsirToolDetection::new(id, ToolKind::Cli);
+        match macos_cli_version(id, CLI_TIMEOUT) {
+            ShellProbe::Found(version) => {
+                record.installed = true;
+                record.status = ToolStatus::Installed;
+                record.version = Some(version);
+                record
+            }
+            ShellProbe::FoundButFailed(error) => record.failed(true, &error),
+            ShellProbe::NotFound(_) => record,
+        }
+    })
+    .await;
+    #[cfg(not(target_os = "macos"))]
     let result = tokio::task::spawn_blocking(move || {
         // Reuse the CC Switch runtime resolver and its shared deadline, process
         // group termination, Windows shim/WSL handling and Node PATH support.
@@ -273,6 +292,7 @@ async fn detect_cli(id: &'static str) -> OsirToolDetection {
     })
 }
 
+#[cfg(any(not(target_os = "macos"), test))]
 fn cli_result(
     id: &str,
     present: bool,
@@ -316,6 +336,7 @@ fn cli_result(
     }
 }
 
+#[cfg(any(not(target_os = "macos"), test))]
 fn parsed_version(bytes: &[u8]) -> Option<String> {
     static VERSION: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
     let text = std::str::from_utf8(bytes.get(..bytes.len().min(4096))?).ok()?;
@@ -326,6 +347,12 @@ fn parsed_version(bytes: &[u8]) -> Option<String> {
     Some(re.captures(text)?.get(1)?.as_str().into())
 }
 
+#[cfg(windows)]
+fn cli_file_present(id: &str) -> bool {
+    super::misc::windows_cli_file_present(id)
+}
+
+#[cfg(not(any(target_os = "macos", windows)))]
 fn cli_file_present(id: &str) -> bool {
     let mut dirs: Vec<PathBuf> = std::env::var_os("PATH")
         .map(|p| {
@@ -367,35 +394,17 @@ fn cli_file_present(id: &str) -> bool {
     }
     #[cfg(unix)]
     dirs.extend(["/opt/homebrew/bin", "/usr/local/bin", "/usr/bin"].map(PathBuf::from));
-    #[cfg(windows)]
-    if let Some(appdata) = dirs::data_dir() {
-        dirs.push(appdata.join("npm"));
-    }
     cli_file_in_dirs(id, &dirs)
 }
 
+#[cfg(all(windows, test))]
+use super::misc::windows_cli_file_in_dirs as cli_file_in_dirs;
+
+#[cfg(all(not(windows), any(not(target_os = "macos"), test)))]
 fn cli_file_in_dirs(id: &str, dirs: &[PathBuf]) -> bool {
-    dirs.iter().filter(|dir| dir.is_absolute()).any(|dir| {
-        #[cfg(windows)]
-        {
-            // Never count Windows Store protocol/App Execution Alias stubs.
-            if dir
-                .to_string_lossy()
-                .replace('\\', "/")
-                .to_ascii_lowercase()
-                .contains("microsoft/windowsapps")
-            {
-                return false;
-            }
-            ["exe", "cmd", "bat"]
-                .iter()
-                .any(|ext| dir.join(format!("{id}.{ext}")).is_file())
-        }
-        #[cfg(not(windows))]
-        {
-            dir.join(id).is_file()
-        }
-    })
+    dirs.iter()
+        .filter(|dir| dir.is_absolute())
+        .any(|dir| dir.join(id).is_file())
 }
 
 #[cfg(target_os = "macos")]

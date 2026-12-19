@@ -19,8 +19,8 @@ mod tool_lifecycle_support;
 #[cfg(target_os = "windows")]
 #[path = "tool_lifecycle_windows.rs"]
 mod tool_lifecycle_windows;
-#[cfg(target_os="macos")]
-#[path="tool_lifecycle_macos.rs"]
+#[cfg(target_os = "macos")]
+#[path = "tool_lifecycle_macos.rs"]
 mod tool_lifecycle_macos;
 #[path = "tool_node_requirement.rs"]
 mod tool_node_requirement;
@@ -430,9 +430,32 @@ pub async fn run_tool_lifecycle_action(
             // one tool at a time so status/error metadata identifies its action.
             for tool in tools {
                 let target = format!("{tool}_{label}");
-                #[cfg(target_os="macos")]
-                if node_repair.contains(*tool) || tool_lifecycle_macos::preferred_entry(tool).is_some() {
+                #[cfg(target_os = "macos")]
+                if matches!(action, ToolLifecycleAction::Install)
+                    && tool_lifecycle_macos::preferred_entry(tool).is_some()
+                {
                     tool_lifecycle_macos::run(tool, &target)?;
+                    continue;
+                }
+                #[cfg(target_os = "macos")]
+                if matches!(action, ToolLifecycleAction::Update) {
+                    let installs = enumerate_tool_installations(tool);
+                    match resolve_update_command(tool, &installs) {
+                        UpdateCommand::Managed(_) => {
+                            tool_lifecycle_macos::run(tool, &target)?;
+                        }
+                        UpdateCommand::Unmanaged => {
+                            return Err(tool_lifecycle_support::Failure::Failed.message());
+                        }
+                        UpdateCommand::Anchored(command) | UpdateCommand::Static(command) => {
+                            if node_repair.contains(*tool) {
+                                tool_lifecycle_macos::run(tool, &target)?;
+                            } else {
+                                let result = run_tool_lifecycle_silently(&command, &target);
+                                finish_macos_cli_action(tool, &target, result)?;
+                            }
+                        }
+                    }
                     continue;
                 }
                 #[cfg(target_os = "windows")]
@@ -442,21 +465,29 @@ pub async fn run_tool_lifecycle_action(
                     result?;
                     continue;
                 }
+                #[cfg(target_os = "windows")]
+                let installs = (matches!(action, ToolLifecycleAction::Update)
+                    && wsl_distro_for_tool(tool).is_none())
+                    .then(|| enumerate_tool_installations(tool));
                 let command_line = build_tool_lifecycle_command(
                     &[*tool],
                     action,
                     wsl_shell_by_tool.as_ref(),
+                    #[cfg(target_os = "windows")]
+                    installs.as_deref(),
                 )
                 .map_err(|_| {
                     log::info!("tool_lifecycle prepare_failed tool={tool} action={label} category=TOOL_INSTALL_FAILED");
                     tool_lifecycle_support::Failure::Failed.message()
                 })?;
+                #[cfg(not(target_os = "windows"))]
                 let result = run_tool_lifecycle_silently(&command_line, &target);
-                #[cfg(target_os="macos")]
-                if tool_lifecycle_macos::supports_repair(tool) && result.as_ref().is_err_and(|e|e.starts_with(tool_lifecycle_support::Failure::Node.code())) {
-                    tool_lifecycle_macos::run(tool,&target)?;
-                    continue;
-                }
+                #[cfg(target_os = "windows")]
+                let result = tool_lifecycle_windows::execute_cli_action(
+                    tool, &command_line, &target, installs.as_deref(),
+                );
+                #[cfg(target_os = "macos")]
+                let result = finish_macos_cli_action(tool, &target, result);
                 #[cfg(target_os = "windows")]
                 if result.as_ref().is_err_and(|error| {
                     error.starts_with(tool_lifecycle_support::Failure::Node.code())
@@ -476,6 +507,18 @@ pub async fn run_tool_lifecycle_action(
         })
         .await;
     super::osir_tools::invalidate_inventory().await;
+    result
+}
+
+#[cfg(target_os = "macos")]
+fn finish_macos_cli_action(tool: &str, label: &str, result: Result<(), String>) -> Result<(), String> {
+    if tool_lifecycle_macos::supports_repair(tool)
+        && result.as_ref().is_err_and(|error| {
+            error.starts_with(tool_lifecycle_support::Failure::Node.code())
+        })
+    {
+        return tool_lifecycle_macos::run(tool, label);
+    }
     result
 }
 
@@ -527,10 +570,16 @@ fn run_tool_lifecycle_silently(command_line: &str, label: &str) -> Result<(), St
 
 #[cfg(target_os = "windows")]
 fn windows_lifecycle_command(bat_file: &Path, effective_path: &str) -> std::process::Command {
-    let mut command = std::process::Command::new("cmd");
+    let mut command = std::process::Command::new(tool_lifecycle_windows::system_program("cmd.exe"));
     command
-        .arg("/C")
+        .args(["/D", "/V:OFF", "/C"])
         .arg(bat_file)
+        .current_dir(
+            bat_file
+                .parent()
+                .expect("temporary batch file has a parent"),
+        )
+        .env("NoDefaultCurrentDirectoryInExePath", "1")
         // MSI 自动重启可能丢失用户 PATH（#8171）。执行与探测共用补全后的 PATH，
         // 让裸 npm 兜底及工具内部启动的 node/npm 都能找到；仅设置子进程环境。
         .env("PATH", effective_path)
@@ -544,6 +593,7 @@ fn finish_lifecycle_output(output: &std::process::Output) -> Result<(), String> 
 }
 
 /// 取文本末尾最多 `n` 行（npm / pip 的关键错误通常出现在输出尾部）。
+#[cfg(any(not(target_os = "macos"), test))]
 fn last_lines(text: &str, n: usize) -> String {
     let lines: Vec<&str> = text.lines().collect();
     let start = lines.len().saturating_sub(n);
@@ -656,6 +706,7 @@ fn build_tool_lifecycle_command(
     tools: &[&str],
     action: ToolLifecycleAction,
     wsl_shell_by_tool: Option<&HashMap<String, WslShellPreferenceInput>>,
+    #[cfg(target_os = "windows")] installs: Option<&[ToolInstallation]>,
 ) -> Result<String, String> {
     let mut lines = Vec::new();
 
@@ -688,6 +739,8 @@ fn build_tool_lifecycle_command(
             action,
             pref.and_then(|p| p.wsl_shell.as_deref()),
             pref.and_then(|p| p.wsl_shell_flag.as_deref()),
+            #[cfg(target_os = "windows")]
+            installs,
         )?;
         lines.push(line);
 
@@ -939,6 +992,14 @@ fn codex_installer_update_command(install: &CodexStandaloneInstall) -> String {
 
 #[cfg(target_os = "windows")]
 fn codex_installer_update_command(install: &CodexStandaloneInstall) -> String {
+    format!(
+        "powershell -NoProfile -ExecutionPolicy Bypass -EncodedCommand {}",
+        powershell_encoded_command(&codex_installer_script(install))
+    )
+}
+
+#[cfg(target_os = "windows")]
+fn codex_installer_script(install: &CodexStandaloneInstall) -> String {
     // PowerShell 单引号字面量里 `'` 写作 `''`；整段经 EncodedCommand 传入，不经 cmd 解析。
     let quote = |value: &str| value.replace('\'', "''");
     let mut script = format!(
@@ -949,10 +1010,7 @@ fn codex_installer_update_command(install: &CodexStandaloneInstall) -> String {
         script.push_str(&format!("$env:CODEX_HOME = '{}'; ", quote(home)));
     }
     script.push_str(CODEX_INSTALL_WINDOWS_SCRIPT);
-    format!(
-        "powershell -NoProfile -ExecutionPolicy Bypass -EncodedCommand {}",
-        powershell_encoded_command(&script)
-    )
+    script
 }
 
 #[cfg(target_os = "windows")]
@@ -1142,6 +1200,13 @@ fn tool_action_shell_command_for_shell(
 
 fn tool_action_shell_command(tool: &str, action: ToolLifecycleAction) -> Option<String> {
     #[cfg(target_os = "windows")]
+    if tool == "codex" {
+        return Some(format!(
+            "{} --include=optional",
+            npm_install_command_for(tool)?
+        ));
+    }
+    #[cfg(target_os = "windows")]
     let shell = LifecycleCommandShell::WindowsBatch;
     #[cfg(not(target_os = "windows"))]
     let shell = LifecycleCommandShell::Posix;
@@ -1175,6 +1240,7 @@ fn build_tool_action_line(
     action: ToolLifecycleAction,
     wsl_shell: Option<&str>,
     wsl_shell_flag: Option<&str>,
+    #[cfg(target_os = "windows")] installs: Option<&[ToolInstallation]>,
 ) -> Result<String, String> {
     #[cfg(target_os = "windows")]
     {
@@ -1190,18 +1256,15 @@ fn build_tool_action_line(
                 .ok_or_else(|| format!("Unsupported tool action target: {tool}"))?;
             return build_wsl_tool_action_line(&distro, &command, wsl_shell, wsl_shell_flag);
         }
-        // ② Windows 原生 update 锚定;install 走静态(install.sh 是 bash 脚本,Windows
-        //    无意义)。**`enumerate_tool_installations` 在这里 per-tool 重做、与前端
-        //    probe 阶段算过的结果不共享是 by design**:run_tool_lifecycle_action 是
-        //    独立 IPC 调用,不信任前端回传的命令字符串(避免命令注入面扩大);前端是
-        //    逐工具触发 lifecycle,batch 化会破坏"逐工具独立成败"的 UX。
+        // Regenerated under the native lifecycle lock. UI preview commands
+        // are display-only.
         let command = match action {
             ToolLifecycleAction::Update => {
-                let installs = enumerate_tool_installations(tool);
-                match resolve_update_command(tool, &installs) {
+                let installs = installs.unwrap_or_default();
+                match resolve_update_command(tool, installs) {
                     UpdateCommand::Anchored(command) | UpdateCommand::Static(command) => command,
                     UpdateCommand::Unmanaged => {
-                        return Err(unmanaged_update_error(tool, &installs));
+                        return Err(unmanaged_update_error(tool, installs));
                     }
                 }
             }
@@ -1231,6 +1294,10 @@ fn build_tool_action_line(
                 let installs = enumerate_tool_installations(tool);
                 match resolve_update_command(tool, &installs) {
                     UpdateCommand::Anchored(command) | UpdateCommand::Static(command) => command,
+                    #[cfg(target_os = "macos")]
+                    UpdateCommand::Managed(_) => {
+                        return Err(tool_lifecycle_support::Failure::Failed.message());
+                    }
                     UpdateCommand::Unmanaged => {
                         return Err(unmanaged_update_error(tool, &installs));
                     }
@@ -1306,28 +1373,16 @@ fn probe_local_version(
     } else {
         #[cfg(target_os = "windows")]
         {
-            // Probe the PATH-default entry (what `tool` resolves to in a
-            // terminal) first, and only fall back to the directory scan when it
-            // is genuinely absent (NotFound). Two goals:
-            // 1. Keep the displayed "current version" aligned with the version
-            //    the user actually runs — a stale shim in a hardcoded fallback
-            //    dir (e.g. an old `%APPDATA%\npm`) must not override a newer
-            //    PATH install (#4701: "updated but still shows the old version").
-            // 2. Mirror the non-Windows structure (`try_get_version` →
-            //    `scan_cli_version`).
-            // `probe_path_default_version` executes only the real executable
-            //    resolved by `where` (App Execution Aliases filtered out), so
-            //    it never `cmd /C tool` into a protocol handler.
-            match probe_path_default_version(tool) {
-                ShellProbe::NotFound(_) => scan_cli_version(tool),
-                found => found,
-            }
+            probe_windows_cli_version(tool)
         }
 
-        #[cfg(not(target_os = "windows"))]
+        #[cfg(target_os = "macos")]
         {
-            #[cfg(target_os="macos")]
-            if tool_lifecycle_macos::preferred_entry(tool).is_some() {return scan_cli_version(tool);}
+            macos_cli_version(tool, INSTALL_PROBE_TIMEOUT)
+        }
+
+        #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+        {
             // PATH 第一个命令优先；只有它确实没装(NotFound)才去常见目录兜底扫描。
             match try_get_version(tool) {
                 ShellProbe::NotFound(_) => scan_cli_version(tool),
@@ -1803,6 +1858,7 @@ fn wsl_auto_shell_command(payload: &str, flag: Option<&str>) -> String {
 /// 按子串而非整行查找：OSC 序列可能没有换行、直接粘在哨兵前面。
 /// 找不到哨兵（shell 在执行载荷之前就失败）时原样返回，保持原有行为。
 #[cfg_attr(not(windows), allow(dead_code))]
+#[cfg(any(not(target_os = "macos"), test))]
 fn after_version_sentinel(output: &str) -> &str {
     match output.rfind(VERSION_PROBE_SENTINEL) {
         Some(i) => output[i + VERSION_PROBE_SENTINEL.len()..].trim(),
@@ -1814,6 +1870,7 @@ fn after_version_sentinel(output: &str) -> &str {
 /// 只认各 shell 的固定格式，避免把工具自身的 `module not found` 之类错误当成没装：
 /// bash/zsh `command not found`，dash/sh `<tool>: not found`，fish `Unknown command`。
 #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+#[cfg(any(not(target_os = "macos"), test))]
 fn is_shell_command_missing(err: &str, tool: &str) -> bool {
     err.contains("command not found")
         || err.contains(&format!("{tool}: not found"))
@@ -1878,7 +1935,7 @@ const NOT_INSTALLED: &str = "not installed or not executable";
 /// 关键区分"没装"与"装了但 `--version` 自身报错退出"（如工具要求更高的 Node 版本）：
 /// 后者必须如实上报、不去别处捞旧版掩盖，否则"升级到新版却跑不起来"会被旧版盖住，
 /// 表现为"升级成功但版本号不变"。
-enum ShellProbe {
+pub(super) enum ShellProbe {
     /// 成功拿到版本号
     Found(String),
     /// 可执行存在、但 `--version` 非零退出（携带诊断信息，如 stderr 末尾若干行）
@@ -1892,7 +1949,7 @@ enum ShellProbe {
 /// Windows 不走此路径：`cmd /C {tool}` 可能误触发 App Execution Alias /
 /// 协议处理器（曾导致 Windows 版整体被禁用），那里改由 `scan_cli_version`
 /// 只执行已定位到的真实可执行文件。
-#[cfg(not(target_os = "windows"))]
+#[cfg(not(any(target_os = "windows", target_os = "macos")))]
 fn try_get_version(tool: &str) -> ShellProbe {
     use std::process::{Command, Stdio};
 
@@ -2267,7 +2324,7 @@ fn extend_from_cli_path_env(
 fn should_skip_cli_path_env_dir(path: &Path) -> bool {
     #[cfg(target_os = "windows")]
     {
-        is_windows_app_execution_alias_dir(path)
+        !path.is_absolute() || is_windows_app_execution_alias_dir(path)
     }
 
     #[cfg(not(target_os = "windows"))]
@@ -2284,8 +2341,9 @@ fn is_windows_app_execution_alias_dir(path: &Path) -> bool {
         .replace('/', "\\")
         .to_ascii_lowercase();
     normalized
-        .trim_end_matches('\\')
-        .ends_with("\\microsoft\\windowsapps")
+        .split('\\')
+        .zip(normalized.split('\\').skip(1))
+        .any(|(parent, child)| parent == "microsoft" && child == "windowsapps")
 }
 
 #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
@@ -2433,6 +2491,7 @@ fn tool_executable_candidates(tool: &str, dir: &Path) -> Vec<std::path::PathBuf>
         let mut candidates = vec![
             dir.join(format!("{tool}.cmd")),
             dir.join(format!("{tool}.exe")),
+            dir.join(format!("{tool}.bat")),
         ];
         if windows_runnable_sibling_for_extensionless_tool(&extensionless).is_none() {
             candidates.push(extensionless);
@@ -2516,7 +2575,13 @@ fn effective_path_string() -> String {
     .map(|dir| dir.to_string_lossy().into_owned())
     .collect::<Vec<_>>()
     .join(";");
-    merge_path_segments_win(&[&process, &user, &machine, &fnm])
+    let merged = merge_path_segments_win(&[&process, &user, &machine, &fnm]);
+    let paths =
+        std::env::split_paths(std::ffi::OsStr::new(&merged)).filter(|path| path.is_absolute());
+    std::env::join_paths(paths)
+        .unwrap_or_default()
+        .to_string_lossy()
+        .into_owned()
 }
 
 /// fnm only puts Node on PATH through `fnm env`, which prepends a per-shell
@@ -2697,10 +2762,6 @@ fn build_tool_search_paths(tool: &str) -> Vec<std::path::PathBuf> {
     let mut search_paths = IndexSet::new();
     #[cfg(target_os = "windows")]
     tool_lifecycle_windows::append_search_paths(tool, &mut search_paths);
-    #[cfg(target_os="macos")]
-    if let Some(entry)=tool_lifecycle_macos::preferred_entry(tool) {
-        if let Some(dir)=entry.parent(){push_unique_path(&mut search_paths,dir.to_path_buf());}
-    }
     if tool == "kimi" {
         let install_dir = std::env::var_os("KIMI_INSTALL_DIR")
             .filter(|value| !value.is_empty())
@@ -2883,6 +2944,15 @@ fn build_tool_search_paths(tool: &str) -> Vec<std::path::PathBuf> {
 
     let path_env = effective_path_os();
     extend_from_cli_path_env(&mut search_paths, path_env);
+    #[cfg(target_os = "macos")]
+    if tool == "codex" {
+        search_paths.extend(tool_lifecycle_macos::bundle_codex_dirs(dirs::home_dir().as_deref()));
+    }
+    #[cfg(target_os = "windows")]
+    {
+        tool_lifecycle_windows::append_configured_search_paths(tool, &mut search_paths);
+        search_paths.retain(|dir| !should_skip_cli_path_env_dir(dir));
+    }
     search_paths.into_iter().collect()
 }
 
@@ -2918,7 +2988,7 @@ fn windows_runnable_sibling_for_extensionless_tool(path: &Path) -> Option<std::p
         return None;
     }
 
-    ["cmd", "exe"]
+    ["cmd", "exe", "bat"]
         .iter()
         .map(|ext| path.with_extension(ext))
         .find(|candidate| candidate.is_file())
@@ -2954,9 +3024,10 @@ fn build_windows_tool_command(
                 format!(" {args}")
             }
         );
-        let mut cmd = Command::new("cmd");
-        cmd.args(["/D", "/S", "/C"])
+        let mut cmd = Command::new(tool_lifecycle_windows::system_program("cmd.exe"));
+        cmd.args(["/D", "/V:OFF", "/S", "/C"])
             .raw_arg(&command)
+            .env("NoDefaultCurrentDirectoryInExePath", "1")
             .env("PATH", new_path)
             .creation_flags(CREATE_NO_WINDOW);
         return cmd;
@@ -2969,7 +3040,7 @@ fn build_windows_tool_command(
     cmd
 }
 
-#[cfg(target_os = "windows")]
+#[cfg(all(target_os = "windows", test))]
 fn run_windows_tool_command(
     tool_path: &Path,
     args: &[&str],
@@ -2978,7 +3049,7 @@ fn run_windows_tool_command(
     build_windows_tool_command(tool_path, args, new_path).output()
 }
 
-#[cfg(target_os = "windows")]
+#[cfg(all(target_os = "windows", test))]
 fn run_windows_tool_version_command(
     tool_path: &Path,
     new_path: &str,
@@ -2986,64 +3057,155 @@ fn run_windows_tool_version_command(
     run_windows_tool_command(tool_path, &["--version"], new_path)
 }
 
-/// Probe the version of the PATH-default entry on Windows. Uses
-/// `resolve_path_default` (which merges the registry PATH and filters out
-/// App Execution Aliases) to get the executable the user actually runs, then
-/// runs `--version` on it. Consumed by `get_single_tool_version_impl` before
-/// the directory scan, so the displayed version matches what `tool` resolves
-/// to in a terminal (#4701).
-///
-/// Returns `NotFound` when no entry is resolved on PATH (the caller falls back
-/// to `scan_cli_version` over the hardcoded/registry dirs); `FoundButFailed`
-/// when an entry was resolved but `--version` exited non-zero (installed but
-/// not runnable), which is reported as-is without falling back, so an old
-/// install elsewhere cannot mask a broken default.
 #[cfg(target_os = "windows")]
-fn probe_path_default_version(tool: &str) -> ShellProbe {
-    let path_default = match resolve_path_default(tool, None) {
-        Ok(Some(p)) => p,
-        _ => return ShellProbe::NotFound(NOT_INSTALLED.to_string()),
-    };
-    let current_path = effective_path_string();
-    match run_windows_tool_version_command(&path_default, &current_path) {
-        Ok(out) => {
-            let stdout = decode_command_output(&out.stdout).trim().to_string();
-            let stderr = decode_command_output(&out.stderr).trim().to_string();
-            if tool == "claude" {
-                return claude_version_probe(out.status.success(), &stdout, &stderr);
-            }
-            if out.status.success() {
-                let raw = if stdout.is_empty() { &stderr } else { &stdout };
-                if raw.is_empty() {
-                    ShellProbe::NotFound(NOT_INSTALLED.to_string())
-                } else {
-                    ShellProbe::Found(extract_version(raw))
-                }
-            } else {
-                let err = if stderr.is_empty() { stdout } else { stderr };
-                if err.is_empty() {
-                    ShellProbe::NotFound(NOT_INSTALLED.to_string())
-                } else {
-                    ShellProbe::FoundButFailed(last_lines(err.trim(), 4))
-                }
-            }
+fn probe_windows_cli_version(tool: &str) -> ShellProbe {
+    match locate_default_tool(
+        tool,
+        CommandDeadline::from_timeout(Some(INSTALL_PROBE_TIMEOUT)),
+    ) {
+        Ok(entry) => probe_windows_cli_entry(tool, &entry, &effective_path_string()),
+        Err(error) if error == format!("{tool} is not installed") => {
+            ShellProbe::NotFound(NOT_INSTALLED.to_string())
         }
-        Err(error) if tool == "claude" => {
-            ShellProbe::FoundButFailed(claude_launcher_error(&path_default, &error.to_string()))
+        Err(error)
+            if error
+                == format!("{tool} is installed but its default installation is ambiguous") =>
+        {
+            ShellProbe::FoundButFailed("已找到多个安装位置，请检查终端使用的工具路径。".into())
         }
-        Err(_) => ShellProbe::NotFound(NOT_INSTALLED.to_string()),
+        Err(_) => ShellProbe::NotFound("本机命令环境暂不可用，请重新检测。".into()),
     }
 }
 
+#[cfg(target_os = "windows")]
+fn probe_windows_cli_entry(tool: &str, entry: &Path, effective_path: &str) -> ShellProbe {
+    let path = format!(
+        "{};{effective_path}",
+        entry.parent().unwrap_or(entry).display()
+    );
+    match run_probe_version_command(entry, &path) {
+        Ok(output) => windows_cli_output_probe(tool, &output),
+        Err(error) if tool == "claude" => {
+            ShellProbe::FoundButFailed(claude_launcher_error(entry, &error))
+        }
+        Err(error) => ShellProbe::FoundButFailed(
+            tool_lifecycle_support::classify_diagnostic(&error).message(),
+        ),
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn windows_cli_output_probe(tool: &str, output: &std::process::Output) -> ShellProbe {
+    let stdout = decode_command_output(&output.stdout);
+    let stderr = decode_command_output(&output.stderr);
+    if tool == "claude" {
+        return claude_version_probe(output.status.success(), &stdout, &stderr);
+    }
+    let diagnostic = format!("{stdout}\n{stderr}");
+    if !output.status.success() || tool_lifecycle_support::native_incomplete(&diagnostic) {
+        return ShellProbe::FoundButFailed(
+            tool_lifecycle_support::classify_diagnostic(&diagnostic).message(),
+        );
+    }
+    for text in [&stdout, &stderr] {
+        if let Some(version) = VERSION_RE.find(text) {
+            return ShellProbe::Found(version.as_str().to_string());
+        }
+    }
+    ShellProbe::FoundButFailed(tool_lifecycle_support::Failure::Failed.message())
+}
+
+#[cfg(target_os = "macos")]
+fn macos_cli_search(
+    tool: &str,
+    deadline: Option<CommandDeadline>,
+) -> (Option<PathBuf>, IndexSet<PathBuf>, std::ffi::OsString) {
+    let default = resolve_path_default(tool, deadline).ok().flatten();
+    let inherited = effective_path_os().unwrap_or_default();
+    let path = login_shell_path(deadline)
+        .map(|login| merge_path_segments(&login, &inherited.to_string_lossy()).into())
+        .unwrap_or(inherited);
+    let mut dirs = IndexSet::new();
+    dirs.extend(std::env::split_paths(&path).filter(|dir| dir.is_absolute()));
+    dirs.extend(
+        build_tool_search_paths(tool)
+            .into_iter()
+            .filter(|dir| dir.is_absolute()),
+    );
+    (default, dirs, path)
+}
+
+#[cfg(target_os = "macos")]
+fn macos_cli_candidates<'a>(
+    tool: &'a str,
+    default: Option<&'a Path>,
+    dirs: &'a IndexSet<PathBuf>,
+) -> impl Iterator<Item = PathBuf> + 'a {
+    default.into_iter().map(Path::to_path_buf).chain(
+        dirs.iter()
+            .map(move |dir| dir.join(tool))
+            .filter(move |entry| Some(entry.as_path()) != default)
+            .filter_map(move |entry| tool_lifecycle_macos::candidate(tool, &entry)),
+    )
+}
+
+#[cfg(target_os = "macos")]
+pub(super) fn macos_cli_version(tool: &str, timeout: std::time::Duration) -> ShellProbe {
+    let deadline = CommandDeadline::from_timeout(Some(timeout));
+    let lookup = CommandDeadline::from_timeout(Some(timeout / 2));
+    let (default, dirs, path) = macos_cli_search(tool, lookup);
+    let managed = tool_lifecycle_macos::preferred_entry(tool);
+    probe_macos_cli_candidates(
+        tool,
+        default.as_deref(),
+        &dirs,
+        &path,
+        managed.as_deref(),
+        deadline,
+    )
+}
+
+#[cfg(target_os = "macos")]
+fn probe_macos_cli_candidates(
+    tool: &str,
+    default: Option<&Path>,
+    dirs: &IndexSet<PathBuf>,
+    path: &std::ffi::OsStr,
+    managed: Option<&Path>,
+    deadline: Option<CommandDeadline>,
+) -> ShellProbe {
+    let mut seen = std::collections::HashSet::new();
+    let mut first_failure = None;
+    for entry in macos_cli_candidates(tool, default, dirs) {
+        let real = entry.canonicalize().unwrap_or_else(|_| entry.clone());
+        if !seen.insert(real) {
+            continue;
+        }
+        let path = prepend_search_dir_to_path(entry.parent().unwrap_or(&entry), path);
+        let remaining = match deadline.map(CommandDeadline::remaining).transpose() {
+            Ok(remaining) => remaining.unwrap_or(INSTALL_PROBE_TIMEOUT),
+            Err(_) => {
+                return first_failure.unwrap_or_else(|| {
+                    ShellProbe::FoundButFailed(tool_lifecycle_support::Failure::Timeout.message())
+                });
+            }
+        };
+        let (probe, _) =
+            tool_lifecycle_macos::probe_entry(tool, &entry, &path, managed == Some(&entry), remaining);
+        if default == Some(&entry) || matches!(probe, ShellProbe::Found(_)) {
+            return probe;
+        }
+        first_failure.get_or_insert(probe);
+    }
+    first_failure.unwrap_or_else(|| ShellProbe::NotFound(NOT_INSTALLED.to_string()))
+}
+
 /// 扫描常见路径查找 CLI（PATH 主命令未命中时的兜底单探）。
+#[cfg(not(any(target_os = "windows", target_os = "macos")))]
 fn scan_cli_version(tool: &str) -> ShellProbe {
-    #[cfg(not(target_os = "windows"))]
     use std::process::Command;
 
     let search_paths = build_tool_search_paths(tool);
-    #[cfg(target_os = "windows")]
-    let current_path = effective_path_string();
-    #[cfg(not(target_os = "windows"))]
     let current_path = effective_path_os().unwrap_or_default();
 
     // 记录"可执行文件存在、但 `--version` 非零退出"时的首个诊断信息。
@@ -3052,10 +3214,6 @@ fn scan_cli_version(tool: &str) -> ShellProbe {
     let mut exec_diagnostic: Option<String> = None;
 
     for path in &search_paths {
-        #[cfg(target_os = "windows")]
-        let new_path = format!("{};{}", path.display(), current_path);
-
-        #[cfg(not(target_os = "windows"))]
         let new_path = prepend_search_dir_to_path(path, &current_path);
 
         for tool_path in tool_executable_candidates(tool, path) {
@@ -3063,10 +3221,6 @@ fn scan_cli_version(tool: &str) -> ShellProbe {
                 continue;
             }
 
-            #[cfg(target_os = "windows")]
-            let output = run_windows_tool_version_command(&tool_path, &new_path);
-
-            #[cfg(not(target_os = "windows"))]
             let output = {
                 Command::new(&tool_path)
                     .arg("--version")
@@ -3203,7 +3357,7 @@ fn infer_install_source_for_install(launcher: &Path, real: &Path) -> &'static st
 
 /// 从 shell 输出里挑出第一个绝对路径行（trim 后以 `/` 开头），跳过交互式登录 shell
 /// （`-lic`）里 .zshrc 打印的欢迎语/提示符等噪音。canonicalize 由调用方做（碰 FS）。
-#[cfg(not(target_os = "windows"))]
+#[cfg(all(not(target_os = "windows"), any(not(target_os = "macos"), test)))]
 fn first_abs_path_line(raw: &str) -> Option<&str> {
     raw.lines().map(str::trim).find(|l| l.starts_with('/'))
 }
@@ -3291,9 +3445,9 @@ fn resolve_path_default(
     deadline: Option<CommandDeadline>,
 ) -> Result<Option<std::path::PathBuf>, String> {
     use std::process::{Command, Stdio};
-    #[cfg(target_os="macos")]
-    if let Some(entry)=tool_lifecycle_macos::preferred_entry(tool) {
-        return Ok(Some(std::fs::canonicalize(&entry).unwrap_or(entry)));
+    #[cfg(target_os = "macos")]
+    if let Some(entry) = tool_lifecycle_macos::preferred_entry(tool) {
+        return Ok(Some(entry));
     }
     let shell = std::env::var("SHELL")
         .ok()
@@ -3319,10 +3473,14 @@ fn resolve_path_default(
     let raw = decode_command_output(&out.stdout);
     // 不能死取第一行：交互式 .zshrc 可能先打印欢迎语（如 "🚀 Welcome back"），
     // command -v 的真实路径在其后；取第一个 `/` 开头的行才稳。
-    let Some(first) = first_abs_path_line(&raw) else {
-        return Ok(None);
-    };
-    Ok(std::fs::canonicalize(first).ok())
+    #[cfg(target_os = "macos")]
+    return Ok(raw.lines().map(str::trim).map(Path::new).find_map(|entry| {
+        (entry.is_absolute() && entry.file_name().is_some_and(|name| name == tool))
+            .then(|| tool_lifecycle_macos::candidate(tool, entry))
+            .flatten()
+    }));
+    #[cfg(not(target_os = "macos"))]
+    Ok(first_abs_path_line(&raw).and_then(|first| std::fs::canonicalize(first).ok()))
 }
 
 #[cfg(target_os = "windows")]
@@ -3358,8 +3516,10 @@ fn resolve_path_default(
     tool: &str,
     deadline: Option<CommandDeadline>,
 ) -> Result<Option<std::path::PathBuf>, String> {
-    if let Some(entry) = tool_lifecycle_windows::preferred_entry(tool) {
-        return Ok(Some(std::fs::canonicalize(&entry).unwrap_or(entry)));
+    if let Some(entry) =
+        tool_lifecycle_windows::preferred_entry(tool).filter(|path| windows_cli_candidate(path))
+    {
+        return Ok(Some(entry));
     }
     // Restrict `where` to the merged effective PATH. A bare `where {tool}` also
     // searches the current directory first, which would let a project-local
@@ -3367,32 +3527,93 @@ fn resolve_path_default(
     // form searches only the supplied environment variable while still seeing
     // registry PATH entries lost by an in-app-update relaunch (#6061).
     let current_path = effective_path_os().unwrap_or_default();
-    let child = windows_path_lookup_command(tool, &current_path)
+    let lookup = windows_path_lookup_command(tool, &current_path)
         .spawn()
-        .map_err(|e| format!("Failed to locate {tool}: {e}"))?;
-    let out = wait_child_output(child, deadline)?;
-    if !out.status.success() {
-        return Ok(None);
+        .map_err(|e| format!("Failed to locate {tool}: {e}"))
+        .and_then(|child| wait_child_output(child, deadline));
+    if let Ok(output) = &lookup {
+        if output.status.success() {
+            if let Some(entry) = windows_cli_path_match(&decode_command_output(&output.stdout)) {
+                return Ok(Some(entry));
+            }
+        }
     }
-    let raw = decode_command_output(&out.stdout);
-    // `where` lists every match on PATH in order; the first is what the user
-    // actually runs. Skip App Execution Aliases (reparse points under
-    // `Microsoft\WindowsApps`) — they launch the Store / a protocol handler,
-    // are not CLIs we can `--version`-probe, and must not be treated as the
-    // PATH default. Take the first remaining real entry.
-    let resolved = raw.lines().map(str::trim).find(|line| {
-        !line.is_empty()
-            && !is_windows_app_execution_alias_dir(
-                Path::new(line).parent().unwrap_or(Path::new("")),
-            )
-    });
-    let Some(first) = resolved else {
-        return Ok(None);
-    };
-    let path = Path::new(first);
-    let preferred =
-        windows_runnable_sibling_for_extensionless_tool(path).unwrap_or_else(|| path.to_path_buf());
-    Ok(std::fs::canonicalize(preferred).ok())
+    // Keep PATH ordering when where.exe is unavailable or cannot represent a
+    // path in its console encoding. Probe only absolute executable candidates.
+    let extensions = std::env::var("PATHEXT").unwrap_or_else(|_| ".COM;.EXE;.BAT;.CMD".into());
+    if let Some(entry) = windows_cli_path_fallback(tool, &current_path, &extensions) {
+        return Ok(Some(entry));
+    }
+    lookup.map(|_| None)
+}
+
+#[cfg(target_os = "windows")]
+fn windows_cli_path_fallback(
+    tool: &str,
+    path: &std::ffi::OsStr,
+    extensions: &str,
+) -> Option<PathBuf> {
+    let extensions: Vec<_> = extensions
+        .split(';')
+        .map(str::trim)
+        .filter(|ext| {
+            [".exe", ".bat", ".cmd"]
+                .iter()
+                .any(|known| ext.eq_ignore_ascii_case(known))
+        })
+        .collect();
+    for dir in std::env::split_paths(path).filter(|dir| !should_skip_cli_path_env_dir(dir)) {
+        for extension in &extensions {
+            let entry = dir.join(format!("{tool}{extension}"));
+            if windows_cli_candidate(&entry) {
+                return Some(entry);
+            }
+        }
+    }
+    None
+}
+
+#[cfg(target_os = "windows")]
+fn windows_cli_path_match(output: &str) -> Option<PathBuf> {
+    output.lines().map(str::trim).find_map(|line| {
+        let path = Path::new(line);
+        if !path.is_absolute() {
+            return None;
+        }
+        let entry = windows_runnable_sibling_for_extensionless_tool(path)
+            .unwrap_or_else(|| path.to_path_buf());
+        windows_cli_candidate(&entry).then_some(entry)
+    })
+}
+
+#[cfg(target_os = "windows")]
+fn windows_cli_candidate(entry: &Path) -> bool {
+    entry.is_absolute()
+        && !is_windows_app_execution_alias_dir(entry)
+        && (is_windows_command_script(entry)
+            || entry
+                .extension()
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("exe"))
+            || (entry.extension().is_none() && is_native_executable(entry)))
+        && entry.is_file()
+        && !std::fs::canonicalize(entry).is_ok_and(|real| is_windows_app_execution_alias_dir(&real))
+}
+
+#[cfg(target_os = "windows")]
+pub(super) fn windows_cli_file_present(tool: &str) -> bool {
+    wsl_distro_for_tool(tool).is_none()
+        && windows_cli_file_in_dirs(tool, &build_tool_search_paths(tool))
+}
+
+#[cfg(target_os = "windows")]
+pub(super) fn windows_cli_file_in_dirs(tool: &str, dirs: &[PathBuf]) -> bool {
+    dirs.iter()
+        .filter(|dir| !should_skip_cli_path_env_dir(dir))
+        .any(|dir| {
+            tool_executable_candidates(tool, dir)
+                .iter()
+                .any(|path| windows_cli_candidate(path))
+        })
 }
 
 /// 升级预检/冲突诊断的单条子进程探测预算。枚举会对每个工具开一次登录 shell、对每处
@@ -3450,6 +3671,51 @@ fn run_probe_version_command(
 /// 枚举工具在系统中的所有安装（不短路）。与 `scan_cli_version` 共用
 /// `build_tool_search_paths`，但不在首个命中处停止——而是对每个去重后的真实
 /// 可执行文件都跑一次 `--version`，从而能发现"升级写入 A 处、PATH 实际用 B 处"。
+#[cfg(target_os = "macos")]
+fn enumerate_tool_installations(tool: &str) -> Vec<ToolInstallation> {
+    let lookup = CommandDeadline::from_timeout(Some(INSTALL_PROBE_TIMEOUT));
+    let (default, dirs, path) = macos_cli_search(tool, lookup);
+    let managed = tool_lifecycle_macos::preferred_entry(tool);
+    let mut seen = std::collections::HashSet::new();
+    macos_cli_candidates(tool, default.as_deref(), &dirs)
+        .filter_map(|entry| {
+            let real = entry.canonicalize().unwrap_or_else(|_| entry.clone());
+            if !seen.insert(real.clone()) {
+                return None;
+            }
+            let is_private = managed.as_ref() == Some(&entry);
+            let new_path = prepend_search_dir_to_path(entry.parent()?, &path);
+            let (probe, exited_with_error) = tool_lifecycle_macos::probe_entry(
+                tool,
+                &entry,
+                &new_path,
+                is_private,
+                INSTALL_PROBE_TIMEOUT,
+            );
+            let (version, error) = match probe {
+                ShellProbe::Found(version) => (Some(version), None),
+                ShellProbe::FoundButFailed(error) | ShellProbe::NotFound(error) => (None, Some(error)),
+            };
+            Some(ToolInstallation {
+                path: entry.to_string_lossy().into_owned(),
+                runnable: version.is_some(),
+                version,
+                error,
+                exited_with_error,
+                source: if is_private {
+                    "osir"
+                } else {
+                    infer_install_source_for_install(&entry, &real)
+                }
+                .to_owned(),
+                is_path_default: default.as_ref() == Some(&entry),
+                real,
+            })
+        })
+        .collect()
+}
+
+#[cfg(not(target_os = "macos"))]
 fn enumerate_tool_installations(tool: &str) -> Vec<ToolInstallation> {
     let search_paths = build_tool_search_paths(tool);
     #[cfg(target_os = "windows")]
@@ -3465,6 +3731,8 @@ fn enumerate_tool_installations(tool: &str) -> Vec<ToolInstallation> {
     )
     .ok()
     .flatten();
+    #[cfg(target_os = "windows")]
+    let path_default = path_default.map(|entry| std::fs::canonicalize(&entry).unwrap_or(entry));
 
     let mut seen: std::collections::HashSet<std::path::PathBuf> = std::collections::HashSet::new();
     let mut installs: Vec<ToolInstallation> = Vec::new();
@@ -3476,6 +3744,11 @@ fn enumerate_tool_installations(tool: &str) -> Vec<ToolInstallation> {
         let new_path = prepend_search_dir_to_path(dir, &current_path);
 
         for tool_path in tool_executable_candidates(tool, dir) {
+            #[cfg(target_os = "windows")]
+            if !windows_cli_candidate(&tool_path) {
+                continue;
+            }
+            #[cfg(not(target_os = "windows"))]
             if !tool_path.exists() {
                 continue;
             }
@@ -3489,6 +3762,14 @@ fn enumerate_tool_installations(tool: &str) -> Vec<ToolInstallation> {
             let output = run_probe_version_command(&tool_path, &new_path);
 
             let (version, runnable, error, exited_with_error) = match output {
+                #[cfg(target_os = "windows")]
+                Ok(out) => match windows_cli_output_probe(tool, &out) {
+                    ShellProbe::Found(version) => (Some(version), true, None, false),
+                    ShellProbe::FoundButFailed(error) | ShellProbe::NotFound(error) => {
+                        (None, false, Some(error), !out.status.success())
+                    }
+                },
+                #[cfg(not(target_os = "windows"))]
                 Ok(out) if tool == "claude" => {
                     let stdout = decode_command_output(&out.stdout);
                     let stderr = decode_command_output(&out.stderr);
@@ -3499,12 +3780,14 @@ fn enumerate_tool_installations(tool: &str) -> Vec<ToolInstallation> {
                         }
                     }
                 }
+                #[cfg(not(target_os = "windows"))]
                 Ok(out) if out.status.success() => {
                     let stdout = decode_command_output(&out.stdout).trim().to_string();
                     let stderr = decode_command_output(&out.stderr).trim().to_string();
                     let raw = if stdout.is_empty() { stderr } else { stdout };
                     (Some(extract_version(&raw)), true, None, false)
                 }
+                #[cfg(not(target_os = "windows"))]
                 Ok(out) => {
                     let stderr = decode_command_output(&out.stderr).trim().to_string();
                     let stdout = decode_command_output(&out.stdout).trim().to_string();
@@ -3523,6 +3806,14 @@ fn enumerate_tool_installations(tool: &str) -> Vec<ToolInstallation> {
                     Some(claude_launcher_error(&tool_path, &e)),
                     false,
                 ),
+                #[cfg(target_os = "windows")]
+                Err(e) => (
+                    None,
+                    false,
+                    Some(tool_lifecycle_support::classify_diagnostic(&e).message()),
+                    false,
+                ),
+                #[cfg(not(target_os = "windows"))]
                 Err(e) => (None, false, Some(e), false),
             };
 
@@ -4301,16 +4592,42 @@ fn locate_default_tool(
     tool: &str,
     deadline: Option<CommandDeadline>,
 ) -> Result<std::path::PathBuf, String> {
+    #[cfg(target_os = "windows")]
+    let lookup_error = match resolve_path_default(tool, deadline) {
+        Ok(Some(entry)) => return Ok(entry),
+        Ok(None) => None,
+        Err(error) => Some(error),
+    };
+    #[cfg(target_os = "macos")]
+    if let Ok(Some(entry)) = resolve_path_default(tool, deadline) {
+        if tool_lifecycle_macos::preferred_entry(tool).as_ref() == Some(&entry)
+            && !tool_lifecycle_macos::private_entry_ready(&entry)
+        {
+            return Err(format!("Failed to run {tool}: repair the private installation"));
+        }
+        return Ok(entry);
+    }
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
     let path_default = resolve_path_default(tool, deadline)?;
 
     let mut seen = std::collections::HashSet::new();
     let mut candidates = Vec::new();
     for dir in build_tool_search_paths(tool) {
         for candidate in tool_executable_candidates(tool, &dir) {
+            #[cfg(target_os = "windows")]
+            if !windows_cli_candidate(&candidate) {
+                continue;
+            }
+            #[cfg(target_os = "macos")]
+            let Some(candidate) = tool_lifecycle_macos::candidate(tool, &candidate) else {
+                continue;
+            };
+            #[cfg(not(any(target_os = "windows", target_os = "macos")))]
             if !candidate.exists() {
                 continue;
             }
             let real = std::fs::canonicalize(&candidate).unwrap_or_else(|_| candidate.clone());
+            #[cfg(not(any(target_os = "windows", target_os = "macos")))]
             if path_default.as_ref() == Some(&real) {
                 return Ok(candidate);
             }
@@ -4320,8 +4637,24 @@ fn locate_default_tool(
         }
     }
 
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
     if let Some(path) = path_default {
         return Ok(path);
+    }
+    #[cfg(target_os = "windows")]
+    if candidates.is_empty() {
+        if let Some(error) = lookup_error {
+            return Err(error);
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    if tool == "codex"
+        && candidates.iter().all(|entry| tool_lifecycle_macos::bundled_entry(entry))
+    {
+        if let Some(entry) = candidates.first() {
+            return Ok(entry.clone());
+        }
     }
 
     match candidates.as_slice() {
@@ -4767,6 +5100,17 @@ fn run_wsl_tool_command(
 fn installs_anchored_command(tool: &str, installs: &[ToolInstallation]) -> Option<String> {
     let inst = default_install(installs)?;
     let real = inst.real.to_string_lossy();
+    #[cfg(target_os = "macos")]
+    {
+        if matches!(tool, "codex" | "gemini" | "dsh" | "opencode")
+            && !is_brew_managed_path(&real)
+            && matches!(inst.source.as_str(), "system" | "nvm" | "fnm" | "mise" | "homebrew")
+        {
+            if let Some(command) = tool_lifecycle_macos::npm_update_command(tool, inst) {
+                return Some(command);
+            }
+        }
+    }
     // Codex 平台分发包损坏自愈：主包在但平台二进制缺失时 codex 跑不起来
     // （runnable=false），此时正常锚定的 `npm i -g @latest` 是 no-op 修不好——改用
     // uninstall+install 重装补回平台二进制。**但仅限会锚定到 sibling npm 的 node 管理器
@@ -4791,6 +5135,10 @@ fn installs_anchored_command(tool: &str, installs: &[ToolInstallation]) -> Optio
             return Some(mcode_installer_update_command(&root));
         }
     }
+    #[cfg(target_os = "windows")]
+    if let Some(command) = tool_lifecycle_windows::npm_update_command(tool, inst) {
+        return Some(command);
+    }
     anchored_command_from_paths(tool, &inst.path, &real)
 }
 
@@ -4814,6 +5162,8 @@ enum UpdateCommand {
     /// 定位不到默认那处，或那处认不出渠道但可能归 npm 管（asdf/nodenv shim 等脚本）
     /// → 静态命令，保持旧行为。
     Static(String),
+    #[cfg(target_os = "macos")]
+    Managed(String),
     /// 默认那处是原生可执行文件且不在 `node_modules` 里：不归 npm 管，也认不出是哪个
     /// 安装器装的（winget、Scoop、Nix、手动下载的二进制……）。退回裸 `npm i -g` 只会
     /// 另装一份 npm 版——要么被原生那份遮蔽、版本号不动，要么反过来顶替它（#7650），
@@ -4822,8 +5172,29 @@ enum UpdateCommand {
 }
 
 fn resolve_update_command(tool: &str, installs: &[ToolInstallation]) -> UpdateCommand {
+    #[cfg(target_os = "macos")]
+    if let Some(inst) = default_install(installs) {
+        if inst.source == "osir" {
+            return UpdateCommand::Managed(format!("更新或修复 {}", inst.path));
+        }
+        if tool_lifecycle_macos::bundled_entry(&inst.real)
+            || tool_lifecycle_macos::bundled_entry(Path::new(&inst.path))
+        {
+            return UpdateCommand::Unmanaged;
+        }
+    }
     if let Some(command) = installs_anchored_command(tool, installs) {
         return UpdateCommand::Anchored(command);
+    }
+    #[cfg(any(target_os = "windows", target_os = "macos"))]
+    if installs.len() > 1 && default_install(installs).is_none() {
+        return UpdateCommand::Unmanaged;
+    }
+    #[cfg(target_os = "macos")]
+    if matches!(tool, "codex" | "gemini" | "dsh") && !installs.is_empty() {
+        // A shell wrapper or an npm-local executable does not establish a global
+        // destination. A generic install would leave the selected launcher in place.
+        return UpdateCommand::Unmanaged;
     }
     if default_install(installs).is_some_and(is_unmanaged_native_install) {
         return UpdateCommand::Unmanaged;
@@ -5009,6 +5380,8 @@ pub async fn probe_tool_installations(
                 let (update, needs_confirmation) = plan_command_for(tool, &installs);
                 let (command, anchored, unmanaged) = match update {
                     UpdateCommand::Anchored(command) => (command, true, false),
+                    #[cfg(target_os = "macos")]
+                    UpdateCommand::Managed(description) => (description, true, false),
                     UpdateCommand::Static(command) => (command, false, false),
                     UpdateCommand::Unmanaged => (String::new(), false, true),
                 };
@@ -8502,10 +8875,11 @@ mod tests {
                 b"#!/usr/bin/env bash\nexec asdf exec gemini \"$@\"\n",
                 true,
             );
-            assert_eq!(
-                resolve_update_command("gemini", &[shim]),
-                UpdateCommand::Static(static_fallback_command("gemini"))
-            );
+            #[cfg(target_os = "macos")]
+            let expected = UpdateCommand::Unmanaged;
+            #[cfg(not(target_os = "macos"))]
+            let expected = UpdateCommand::Static(static_fallback_command("gemini"));
+            assert_eq!(resolve_update_command("gemini", &[shim]), expected);
         }
 
         #[test]
@@ -8518,22 +8892,23 @@ mod tests {
                 &MACH_O_64,
                 true,
             );
-            assert_eq!(
-                resolve_update_command("gemini", &[bundled]),
-                UpdateCommand::Static(static_fallback_command("gemini"))
-            );
+            #[cfg(target_os = "macos")]
+            let expected = UpdateCommand::Unmanaged;
+            #[cfg(not(target_os = "macos"))]
+            let expected = UpdateCommand::Static(static_fallback_command("gemini"));
+            assert_eq!(resolve_update_command("gemini", &[bundled]), expected);
         }
 
         #[test]
-        fn unknown_default_keeps_static_command() {
-            // 多处安装又定位不到默认那处:不知道命令行用的是哪份,维持旧行为(前端会弹确认)。
+        fn multiple_installations_without_default_use_platform_policy() {
             let dir = tempfile::tempdir().unwrap();
             let a = installed(&dir, "a/bin/gemini", &MACH_O_64, false);
             let b = installed(&dir, "b/bin/gemini", &MACH_O_64, false);
-            assert_eq!(
-                resolve_update_command("gemini", &[a, b]),
-                UpdateCommand::Static(static_fallback_command("gemini"))
-            );
+            #[cfg(any(target_os = "windows", target_os = "macos"))]
+            let expected = UpdateCommand::Unmanaged;
+            #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+            let expected = UpdateCommand::Static(static_fallback_command("gemini"));
+            assert_eq!(resolve_update_command("gemini", &[a, b]), expected);
         }
 
         #[test]
@@ -11177,6 +11552,7 @@ if [ "$1" = i ] && { [ "$TEST_MODE" = healthy ] || { { [ "$TEST_MODE" = repair ]
             vec![
                 PathBuf::from("C:\\tools\\opencode.cmd"),
                 PathBuf::from("C:\\tools\\opencode.exe"),
+                PathBuf::from("C:\\tools\\opencode.bat"),
                 PathBuf::from("C:\\tools\\opencode"),
             ]
         );
@@ -11193,7 +11569,14 @@ if [ "$1" = i ] && { [ "$TEST_MODE" = healthy ] || { { [ "$TEST_MODE" = repair ]
 
         let candidates = tool_executable_candidates("codex", dir.path());
 
-        assert_eq!(candidates, vec![cmd.clone(), dir.path().join("codex.exe")]);
+        assert_eq!(
+            candidates,
+            vec![
+                cmd,
+                dir.path().join("codex.exe"),
+                dir.path().join("codex.bat")
+            ]
+        );
         assert!(!candidates.contains(&extensionless));
     }
 
@@ -11209,6 +11592,53 @@ if [ "$1" = i ] && { [ "$TEST_MODE" = healthy ] || { { [ "$TEST_MODE" = repair ]
         let preferred = windows_runnable_sibling_for_extensionless_tool(&extensionless);
 
         assert_eq!(preferred.as_deref(), Some(cmd.as_path()));
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn windows_cli_probe_preserves_failed_entry_and_redacts_output() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("codex.bat");
+        for contents in [
+            "@echo off\r\nexit /b 1\r\n",
+            "@echo off\r\necho synthetic-secret\r\n",
+        ] {
+            std::fs::write(&path, contents).unwrap();
+            assert!(tool_executable_candidates("codex", dir.path()).contains(&path));
+            let result = probe_windows_cli_entry("codex", &path, "");
+            assert!(matches!(result, ShellProbe::FoundButFailed(detail)
+                if detail == tool_lifecycle_support::Failure::Failed.message()));
+        }
+        std::fs::write(&path, "@echo off\r\necho codex-cli 0.120.0\r\n").unwrap();
+        assert!(matches!(probe_windows_cli_entry("codex", &path, ""),
+            ShellProbe::Found(version) if version == "0.120.0"));
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn windows_cli_lookup_skips_invalid_matches_and_keeps_custom_entry() {
+        let root = tempfile::tempdir().unwrap();
+        let custom = root.path().join("非默认 工具");
+        let aliases = root.path().join("Microsoft/WindowsApps/vendor");
+        std::fs::create_dir_all(&custom).unwrap();
+        std::fs::create_dir_all(&aliases).unwrap();
+        let alias = aliases.join("codex.exe");
+        let real = custom.join("codex.bat");
+        std::fs::write(&alias, "").unwrap();
+        std::fs::write(&real, "").unwrap();
+        let reported = format!(
+            "codex.cmd\n{}\n{}\n{}\n",
+            custom.join("missing.exe").display(),
+            alias.display(),
+            real.display()
+        );
+        assert_eq!(windows_cli_path_match(&reported), Some(real.clone()));
+        assert_eq!(windows_cli_path_match("codex.cmd"), None);
+        let path = std::env::join_paths([Path::new("."), &aliases, &custom]).unwrap();
+        assert_eq!(
+            windows_cli_path_fallback("codex", &path, ".exe;.bat;.cmd"),
+            Some(real)
+        );
     }
 
     #[cfg(target_os = "windows")]

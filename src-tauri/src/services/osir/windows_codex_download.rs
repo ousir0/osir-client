@@ -169,13 +169,14 @@ async fn receive(
     let mut reported = 0;
     let mut hasher = Sha256::new();
     operation.update("downloading", Some(DownloadProgress { received: 0, total }))?;
-    // Resume only a digest-pinned object in this same operation. A fresh
-    // response to a Range request replaces the partial file from byte zero.
+    // An official URL can change between requests. Resume only a pinned
+    // digest or an exact strong validator, within this operation.
+    let mut validator: Option<header::HeaderValue> = None;
     'attempts: for attempt in 0..3 {
         if attempt > 0 {
             tokio::time::sleep(Duration::from_millis(400 * attempt)).await;
         }
-        let offset = if release.sha256.is_some() && size < total {
+        let offset = if (release.sha256.is_some() || validator.is_some()) && size < total {
             size
         } else {
             0
@@ -185,13 +186,39 @@ async fn receive(
             .header(header::ACCEPT_ENCODING, "identity");
         if offset > 0 {
             request = request.header(header::RANGE, format!("bytes={offset}-"));
+            if let Some(tag) = &validator {
+                request = request.header(header::IF_RANGE, tag);
+            }
         }
         let mut response = match request.send().await {
             Ok(r) => r,
             Err(e) if e.is_connect() || e.is_timeout() => continue,
             Err(_) => return Err(NETWORK.into()),
         };
+        if matches!(response.status().as_u16(), 408 | 500 | 502 | 503 | 504)
+            && !response.headers().contains_key(header::RETRY_AFTER)
+        {
+            continue;
+        }
         let start = validate_response(&response, offset, total)?;
+        if release.sha256.is_none() {
+            let headers = response.headers();
+            let strong = headers.get(header::ETAG).filter(|tag| {
+                let value = tag.as_bytes();
+                headers.get_all(header::ETAG).iter().count() == 1
+                    && value.len() >= 2
+                    && value.len() <= 256
+                    && value.starts_with(b"\"")
+                    && value.ends_with(b"\"")
+                    && value[1..value.len() - 1]
+                        .iter()
+                        .all(|&c| c == 0x21 || (0x23..=0x7e).contains(&c))
+            });
+            if start > 0 && (strong.is_none() || strong != validator.as_ref()) {
+                return Err(INVALID.into());
+            }
+            validator = strong.cloned();
+        }
         if start == 0 && size != 0 {
             file.set_len(0).await.map_err(|_| STORAGE)?;
             file.seek(SeekFrom::Start(0)).await.map_err(|_| STORAGE)?;
@@ -224,7 +251,7 @@ async fn receive(
             }
         }
         if size != total {
-            return Err("Windows 安装包下载不完整，请重试".into());
+            continue;
         }
         file.flush().await.map_err(|_| STORAGE)?;
         file.sync_all().await.map_err(|_| STORAGE)?;
@@ -393,6 +420,35 @@ mod tests {
         );
         assert!(!requests[1].contains("range:"));
     }
+    #[tokio::test]
+    async fn official_download_resumes_only_the_same_strong_etag() {
+        let tag = "ETag: \"pkg-1\"\r\n";
+        let tagged = |response: &str| response.replace("Connection:", &format!("{tag}Connection:"));
+        let (package, requests) = run(vec![tagged(FIRST), tagged(RESUME)], None).await;
+        assert!(requests[1].contains("\r\nif-range: \"pkg-1\"\r\n"));
+        assert!(requests[1].contains("\r\nrange: bytes=3-\r\n"));
+        assert_eq!(
+            std::fs::read(package.unwrap().path()).unwrap(),
+            b"abcdefghij"
+        );
+        for invalid in [RESUME.into(), tagged(RESUME).replace("pkg-1", "pkg-2")] {
+            assert!(run(vec![tagged(FIRST), invalid], None).await.0.is_err());
+        }
+    }
+
+    #[tokio::test]
+    async fn transient_server_error_does_not_discard_a_partial_download() {
+        let retry =
+            "HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+        let (package, requests) =
+            run(vec![FIRST.into(), retry.into(), RESUME.into()], hash()).await;
+        assert_eq!(
+            std::fs::read(package.unwrap().path()).unwrap(),
+            b"abcdefghij"
+        );
+        assert!(requests[2].contains("range: bytes=3-"));
+    }
+
     #[tokio::test]
     async fn invalid_partial_response_or_package_is_never_admitted() {
         for bad in [

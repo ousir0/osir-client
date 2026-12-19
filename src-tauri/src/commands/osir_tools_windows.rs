@@ -95,6 +95,14 @@ extern "system" {
     fn ProcessIdToSessionId(pid: u32, session: *mut u32) -> i32;
 }
 fn processes(entries: &[Installation]) -> Result<Vec<Process>, String> {
+    let images = entries
+        .iter()
+        .map(Installation::window_image)
+        .collect::<Vec<_>>();
+    matching_processes(&images)
+}
+
+fn matching_processes(images: &[impl AsRef<str>]) -> Result<Vec<Process>, String> {
     let mut current_session = 0;
     if unsafe { ProcessIdToSessionId(std::process::id(), &mut current_session) } == 0 {
         return Err("无法确认当前 Windows 用户会话".into());
@@ -116,9 +124,9 @@ fn processes(entries: &[Installation]) -> Result<Vec<Process>, String> {
         .filter_map(|pid| Process::open(pid, false))
         .filter(|p| {
             p.alive()
-                && entries
+                && images
                     .iter()
-                    .any(|e| support::same_path(&p.image, e.window_image()))
+                    .any(|image| support::same_path(&p.image, image.as_ref()))
         })
         .collect())
 }
@@ -159,45 +167,49 @@ fn activate(processes: &[Process]) -> Result<(bool, bool), String> {
 
 pub(super) async fn detect(id: &str) -> OsirToolDetection {
     let mut result = OsirToolDetection::new(id, ToolKind::Desktop);
-    match discover(id).await {
-        Ok(entries) => {
-            if let Some(entry) = entries.first() {
-                result.installed = true;
-                result.status = ToolStatus::Installed;
-                result.version = Some(entry.version.clone());
-                result.path = Some(entry.root.clone());
-                result.launch_supported = !crate::distribution::is_isolated();
+    let entries = if id == "codex" {
+        match support::registered_codex().await {
+            Ok(Some(package)) => {
+                result.path = Some(package.root);
+                result.version = Some(package.version);
+                match package.entry {
+                    Some(entry) => vec![entry],
+                    None => {
+                        return result
+                            .failed(true, "已安装 Codex，但无法确认应用入口，请在工具管理中修复")
+                    }
+                }
             }
+            Ok(None) => return result,
+            Err(error) => return result.failed(false, &error),
         }
-        Err(error) => result = result.failed(false, &error),
+    } else {
+        match discover(id).await {
+            Ok(entries) => entries,
+            Err(error) => return result.failed(false, &error),
+        }
+    };
+    let Some(entry) = entries.first() else {
+        return result;
+    };
+    result.installed = true;
+    result.status = ToolStatus::Installed;
+    result.version = Some(entry.version.clone());
+    result.path = Some(entry.root.clone());
+    result.launch_supported = !crate::distribution::is_isolated();
+    match processes(&entries) {
+        Ok(running) => {
+            result.runtime_status = if running.is_empty() {
+                ToolRuntimeStatus::Stopped
+            } else {
+                ToolRuntimeStatus::Running
+            };
+            result.close_supported = result.launch_supported;
+            result.restart_supported = result.launch_supported;
+        }
+        Err(error) => result.runtime_error = Some(error),
     }
     result
-}
-pub(super) async fn refresh_runtime(_: &tauri::AppHandle, records: &mut [OsirToolDetection]) {
-    for record in records.iter_mut().filter(|r| r.kind == ToolKind::Desktop) {
-        let result = async {
-            let entries = discover(&record.id).await?;
-            processes(&entries).map(|p| !p.is_empty())
-        }
-        .await;
-        match result {
-            Ok(running) => {
-                record.runtime_status = if running {
-                    ToolRuntimeStatus::Running
-                } else {
-                    ToolRuntimeStatus::Stopped
-                };
-                record.close_supported = record.installed && !crate::distribution::is_isolated();
-                record.restart_supported = record.close_supported;
-            }
-            Err(error) => {
-                record.runtime_status = ToolRuntimeStatus::Unavailable;
-                record.runtime_error = Some(error);
-                record.close_supported = false;
-                record.restart_supported = false;
-            }
-        }
-    }
 }
 
 async fn close_checked(entries: &[Installation], force: bool) -> Result<bool, String> {
@@ -388,20 +400,25 @@ pub(crate) async fn desktop_detection(
     use crate::services::osir::codex_desktop::{
         DesktopDetection, DesktopInstallation, DetectionStatus,
     };
-    let entries = discover("codex").await?;
+    let registration = support::registered_codex().await?;
+    let verified = registration
+        .as_ref()
+        .is_none_or(|package| package.entry.is_some());
     Ok(DesktopDetection {
-        status: if entries.is_empty() {
+        status: if registration.is_none() {
             DetectionStatus::NotFound
-        } else {
+        } else if verified {
             DetectionStatus::Detected
+        } else {
+            DetectionStatus::InspectionFailed
         },
         comparison_complete: true,
-        installations: entries
+        installations: registration
             .into_iter()
-            .map(|e| DesktopInstallation {
-                path: e.root,
-                build: Some(e.version.clone()),
-                version: Some(e.version),
+            .map(|package| DesktopInstallation {
+                path: package.root,
+                build: Some(package.version.clone()),
+                version: Some(package.version),
             })
             .collect(),
         message: "已检查当前 Windows 用户的 Codex Desktop 注册安装".into(),
@@ -414,9 +431,14 @@ pub(super) async fn workbuddy_running() -> Result<bool, String> {
     Ok(!processes(&entries)?.is_empty())
 }
 
-pub(crate) async fn codex_running() -> Result<bool, String> {
-    let entries = discover("codex").await?;
-    Ok(!processes(&entries)?.is_empty())
+pub(crate) fn codex_running(root: &str) -> Result<bool, String> {
+    let images = [
+        format!(r"{root}\app\Codex.exe"),
+        format!(r"{root}\app\ChatGPT.exe"),
+    ];
+    Ok(!matching_processes(&images)
+        .map_err(|_| "无法确认 Codex 是否已退出，请重试")?
+        .is_empty())
 }
 
 fn unique_instance(processes: &[Process]) -> Result<(), String> {

@@ -32,6 +32,64 @@ pub struct DesktopDetection {
     pub recovery_targets: Vec<String>,
 }
 
+#[cfg(target_os = "macos")]
+use serde_json::Value;
+#[cfg(target_os = "macos")]
+use std::os::unix::fs::PermissionsExt;
+#[cfg(target_os = "macos")]
+use std::path::{Component, Path};
+
+// Tool inventory, launch and the update panel must agree on the default copy.
+#[cfg(target_os = "macos")]
+pub(crate) fn codex_roots(home: Option<&Path>) -> Vec<PathBuf> {
+    let applications = home
+        .filter(|p| p.is_absolute())
+        .map(|p| p.join("Applications"));
+    let mut roots = Vec::new();
+    if let Some(path) = &applications {
+        roots.push(path.join("OSIR Codex"));
+    }
+    roots.push(PathBuf::from("/Applications"));
+    roots.extend(applications);
+    roots
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) fn validate_executable(path: &Path, metadata: &Value) -> Result<PathBuf, ()> {
+    // WorkBuddy currently ships CFBundleExecutable=Electron. Accept a single
+    // metadata basename, never a shell line or an arbitrary path.
+    let name = metadata
+        .get("CFBundleExecutable")
+        .and_then(Value::as_str)
+        .ok_or(())?;
+    if !safe_executable_name(name) {
+        return Err(());
+    }
+    let real = path
+        .join("Contents/MacOS")
+        .join(name)
+        .canonicalize()
+        .map_err(|_| ())?;
+    let executable_metadata = std::fs::metadata(&real).map_err(|_| ())?;
+    if !real.starts_with(path)
+        || !executable_metadata.is_file()
+        || executable_metadata.permissions().mode() & 0o111 == 0
+    {
+        return Err(());
+    }
+    Ok(real)
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) fn safe_executable_name(name: &str) -> bool {
+    let mut parts = Path::new(name).components();
+    !name.is_empty()
+        && !name.chars().any(char::is_control)
+        && !name.contains(['/', '\\'])
+        && matches!(parts.next(), Some(Component::Normal(_)))
+        && parts.next().is_none()
+}
+
 // Manager identifies the Codex lineage by bundle ID, including its renamed
 // ChatGPT.app. The unrelated ChatGPT Classic bundle must not be accepted.
 #[cfg(any(target_os = "macos", test))]
@@ -60,6 +118,8 @@ fn detect_in_roots(
     mut read_metadata: impl FnMut(&std::path::Path) -> Result<serde_json::Value, ()>,
 ) -> DesktopDetection {
     let mut installations = Vec::new();
+    #[cfg(target_os = "macos")]
+    let mut incomplete = Vec::new();
     let mut inspection_failed = false;
     let mut seen = std::collections::HashSet::new();
     for root in roots {
@@ -81,7 +141,11 @@ fn detect_in_roots(
                     continue;
                 }
             };
-            if !seen.insert(canonical) {
+            if path.is_symlink() {
+                inspection_failed = true;
+                continue;
+            }
+            if !seen.insert(canonical.clone()) {
                 continue;
             }
             // Existing bundles with missing/invalid metadata are not "absent".
@@ -95,6 +159,13 @@ fn detect_in_roots(
                     if let Some(installation) =
                         from_metadata(path.to_string_lossy().into(), &metadata)
                     {
+                        // Keep evidence of damaged copies, but prefer usable installations.
+                        #[cfg(target_os = "macos")]
+                        if validate_executable(&canonical, &metadata).is_err() {
+                            inspection_failed = true;
+                            incomplete.push(installation);
+                            continue;
+                        }
                         installations.push(installation);
                     }
                 }
@@ -102,6 +173,8 @@ fn detect_in_roots(
             }
         }
     }
+    #[cfg(target_os = "macos")]
+    installations.extend(incomplete);
     let (status, message) = if !installations.is_empty() {
         (
             DetectionStatus::Detected,
@@ -133,12 +206,7 @@ fn detect_in_roots(
 
 #[cfg(target_os = "macos")]
 pub fn detect() -> DesktopDetection {
-    let mut roots = vec![PathBuf::from("/Applications")];
-    if let Some(home) = std::env::var_os("HOME") {
-        let applications = PathBuf::from(home).join("Applications");
-        roots.push(applications.join("OSIR Codex"));
-        roots.push(applications);
-    }
+    let roots = codex_roots(dirs::home_dir().as_deref());
     detect_in_roots(&roots, |plist| {
         let metadata = std::fs::symlink_metadata(plist).map_err(|_| ())?;
         if !metadata.is_file() || metadata.file_type().is_symlink() || metadata.len() > 64 * 1024 {
@@ -270,16 +338,26 @@ mod tests {
         }
     }
 
+    #[cfg(target_os = "macos")]
+    fn fixture_main(app: &Path) {
+        std::fs::create_dir_all(app.join("Contents/MacOS")).unwrap();
+        let main = app.join("Contents/MacOS/ChatGPT");
+        std::fs::write(&main, b"fixture").unwrap();
+        std::fs::set_permissions(&main, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
     #[test]
     fn duplicate_roots_are_inspected_once_and_classic_is_excluded() {
         let home = tempfile::tempdir().unwrap();
         std::fs::create_dir(home.path().join("Codex.app")).unwrap();
         std::fs::create_dir(home.path().join("ChatGPT.app")).unwrap();
+        #[cfg(target_os = "macos")]
+        fixture_main(&home.path().join("Codex.app"));
         let mut calls = 0;
         let result = detect_in_roots(&[home.path().to_owned(), home.path().to_owned()], |path| {
             calls += 1;
             Ok(if path.starts_with(home.path().join("Codex.app")) {
-                json!({"CFBundleIdentifier":"com.openai.codex","CFBundleShortVersionString":" 1.2.3 "})
+                json!({"CFBundleIdentifier":"com.openai.codex", "CFBundleShortVersionString":" 1.2.3 ","CFBundleExecutable":"ChatGPT"})
             } else {
                 json!({"CFBundleIdentifier":"com.openai.chat"})
             })
@@ -308,6 +386,22 @@ mod tests {
         assert!(!result.comparison_complete);
         assert_eq!(result.installations.len(), 1);
         assert!(result.message.contains("部分候选安装无法读取"));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn mac_desktop_broken_copy_preserves_evidence_but_yields_to_working_copy() {
+        let home = tempfile::tempdir().unwrap();
+        let root = home.path().canonicalize().unwrap();
+        let good = root.join("ChatGPT.app");
+        std::fs::create_dir(root.join("Codex.app")).unwrap();
+        fixture_main(&good);
+        let result = detect_in_roots(&[root], |_| {
+            Ok(json!({"CFBundleIdentifier":"com.openai.codex","CFBundleExecutable":"ChatGPT"}))
+        });
+        assert_eq!(result.installations.len(), 2);
+        assert_eq!(result.installations[0].path, good.to_string_lossy());
+        assert!(!result.comparison_complete);
     }
 
     #[test]

@@ -1,18 +1,19 @@
 //! Bounded, read-only adapter for the existing Desktop metadata contract.
 //! Keep Codex candidates/identity aligned with services/osir/codex_desktop and
 //! desktop_install; never call the install coordinator (leases/journals/writes).
-//! The existing public detect() uses an unbounded plutil.output(), so this
-//! inventory shares its types, identity and roots, with a bounded transport.
 
 use super::{
     OsirToolClose, OsirToolDetection, OsirToolLaunch, ToolKind, ToolRuntimeStatus, ToolStatus,
     WorkBuddyLaunch,
 };
+#[cfg(test)]
+use crate::services::osir::codex_desktop::safe_executable_name;
 use crate::services::osir::codex_desktop::DesktopInstallation;
+use crate::services::osir::codex_desktop::{codex_roots, validate_executable};
 use crate::services::osir::desktop_install::signature_verifier::BUNDLE_ID;
 use serde_json::Value;
 use std::os::unix::fs::PermissionsExt;
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::{Duration, Instant};
 
@@ -72,20 +73,15 @@ impl From<()> for InspectionError {
 }
 
 fn candidates(id: &str) -> Vec<PathBuf> {
-    let home = std::env::var_os("HOME")
-        .map(PathBuf::from)
-        .filter(|p| p.is_absolute());
+    let home = dirs::home_dir().filter(|p| p.is_absolute());
     candidate_paths(id, &candidate_roots(id, home.as_deref()))
 }
 
 fn candidate_roots(id: &str, home: Option<&Path>) -> Vec<PathBuf> {
-    let mut roots = Vec::new();
     if id == "codex" {
-        if let Some(home) = home {
-            // Prefer the copy updated by OSIR over another system installation.
-            roots.push(home.join("Applications/OSIR Codex"));
-        }
+        return codex_roots(home);
     }
+    let mut roots = Vec::new();
     roots.push(PathBuf::from("/Applications"));
     if let Some(home) = home {
         let applications = home.join("Applications");
@@ -229,31 +225,6 @@ fn installation_from_metadata(
     }))
 }
 
-fn validate_executable(path: &Path, metadata: &Value) -> Result<PathBuf, ()> {
-    // WorkBuddy currently ships CFBundleExecutable=Electron. Accept a single
-    // metadata basename, never a shell line or an arbitrary path.
-    let name = metadata
-        .get("CFBundleExecutable")
-        .and_then(Value::as_str)
-        .ok_or(())?;
-    if !safe_executable_name(name) {
-        return Err(());
-    }
-    let real = path
-        .join("Contents/MacOS")
-        .join(name)
-        .canonicalize()
-        .map_err(|_| ())?;
-    let executable_metadata = std::fs::metadata(&real).map_err(|_| ())?;
-    if !real.starts_with(path)
-        || !executable_metadata.is_file()
-        || executable_metadata.permissions().mode() & 0o111 == 0
-    {
-        return Err(());
-    }
-    Ok(real)
-}
-
 fn version_field(metadata: &Value, key: &str) -> Option<String> {
     let value = match metadata.get(key)? {
         Value::String(s) => s.trim().to_string(),
@@ -267,15 +238,6 @@ fn version_field(metadata: &Value, key: &str) -> Option<String> {
             .chars()
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '+' | '_')))
     .then_some(value)
-}
-
-fn safe_executable_name(name: &str) -> bool {
-    let mut parts = Path::new(name).components();
-    !name.is_empty()
-        && !name.chars().any(char::is_control)
-        && !name.contains(['/', '\\'])
-        && matches!(parts.next(), Some(Component::Normal(_)))
-        && parts.next().is_none()
 }
 
 async fn system_output(

@@ -91,7 +91,7 @@ fn resume(b: &mut Memory, v: &Verify) -> Result<Journal> {
 }
 #[test]
 fn fresh_and_replace_finish_with_durable_receipt() {
-    for previous in [None, Some(41)] {
+    for previous in [None, Some(41), Some(42)] {
         let (mut b, v, mut j) = fixture(previous);
         let root = j.root.clone();
         begin(&mut b, &v, &root, &mut j).unwrap();
@@ -111,8 +111,8 @@ fn failed_journal_prevents_first_rename() {
 }
 #[test]
 fn recover_each_replacement_rename_window() {
-    for boundary in [1, 2] {
-        let (mut b, v, mut j) = fixture(Some(41));
+    for (boundary, before) in [(1, 41), (2, 41), (1, 42), (2, 42)] {
+        let (mut b, v, mut j) = fixture(Some(before));
         b.fail_after_rename = Some(boundary);
         let root = j.root.clone();
         assert_eq!(begin(&mut b, &v, &root, &mut j), Err(Error::Storage));

@@ -121,7 +121,17 @@ pub async fn osir_codex_install_start(
     target_path: Option<String>,
     expected_installed_build: Option<u64>,
     expected_source: Option<InstallSource>,
+    reinstall: Option<bool>,
 ) -> Result<Value, String> {
+    let reinstall = reinstall.unwrap_or(false);
+    if reinstall
+        && (!cfg!(target_os = "macos")
+            || target_path.is_none()
+            || expected_installed_build != Some(expected_build)
+            || expected_source.is_none())
+    {
+        return Err("请重新检查当前版本，再选择重新安装".into());
+    }
     #[cfg(target_os = "macos")]
     {
         let _ = app;
@@ -136,6 +146,7 @@ pub async fn osir_codex_install_start(
                 source.into(),
                 expected_build,
                 expected_source.map(|source| (expected_installed_build, source.into())),
+                reinstall,
             )
             .await
             .map_err(safe);
@@ -278,7 +289,10 @@ pub async fn osir_codex_install_local(
     state: State<'_, OsirInstallerState>,
     action: String,
     target_path: Option<String>,
+    expected_installed_build: Option<u64>,
 ) -> Result<Value, String> {
+    #[cfg(not(target_os = "windows"))]
+    let _ = expected_installed_build;
     #[cfg(target_os = "macos")]
     {
         use crate::services::osir::desktop_install::coordinator::LocalAction;
@@ -310,10 +324,19 @@ pub async fn osir_codex_install_local(
     }
     #[cfg(target_os = "windows")]
     {
-        return state
+        let result = state
             .windows
-            .local(&app, &action, target_path.as_deref())
+            .local(
+                &app,
+                &action,
+                target_path.as_deref(),
+                expected_installed_build,
+            )
             .await;
+        if action == "repair" {
+            super::osir_tools::invalidate_inventory().await;
+        }
+        return result;
     }
     #[cfg(not(any(target_os = "macos", target_os = "windows")))]
     {

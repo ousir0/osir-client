@@ -732,3 +732,20 @@ async fn native_subprocess_deadline_is_enforced_without_launching_any_tool() {
     .is_err());
     assert!(start.elapsed() < Duration::from_secs(2));
 }
+
+#[tokio::test]
+#[ignore = "requires an installed signed Codex on macOS, read-only"]
+async fn mac_desktop_installed_codex_matches_inventory_and_verifier() {
+    use crate::services::osir::desktop_install::{signature_verifier::SystemVerifier, Verifier};
+    let inventory = detect("codex").await;
+    let desktop = crate::services::osir::codex_desktop::detect();
+    let first = desktop.installations.first().expect("installed Codex");
+    assert_eq!(inventory.status, ToolStatus::Installed);
+    assert_eq!(inventory.path.as_deref(), Some(first.path.as_str()));
+    assert_eq!(inventory.version, first.version);
+    let build = first.build.as_ref().unwrap().parse().unwrap();
+    SystemVerifier
+        .verify(Path::new(&first.path), build)
+        .unwrap();
+    println!("Codex build {build}, version {:?}", first.version);
+}
