@@ -84,7 +84,7 @@ jobs:
     if: ${{ !inputs.backup_preflight_only && !inputs.acceptance_only }}
     name: Windows x64 NSIS and packaged lifecycle
     # Use the same Windows image as the real Store deployment acceptance.
-    runs-on: ${{ inputs.verify_codex_upgrade && 'windows-2025' || 'windows-2022' }}
+    runs-on: windows-2022
     timeout-minutes: 120
     defaults:
       run:
@@ -145,7 +145,7 @@ jobs:
         uses: Swatinem/rust-cache@779680da715d629ac1d338a641029a2f4372abb5 # v2.8.2
         with:
           prefix-key: osir-native-v1
-          key: ${{ inputs.verify_codex_upgrade && 'windows-2025' || 'windows-2022' }}-x64-${{ inputs.channel }}
+          key: windows-2022-x64-${{ inputs.channel }}
           env-vars: CARGO CC CFLAGS CXX CMAKE RUST ImageOS ImageVersion
           workspaces: src-tauri -> target
           cache-bin: false
@@ -158,46 +158,100 @@ jobs:
       - name: Validate unsigned Windows packaging configuration
         run: node scripts/osir-build-windows.mjs $env:OSIR_CHANNEL --check
 
-      - name: Verify native Windows configuration backup lifecycle and ACLs
+      - name: Verify Windows backup, CLI, installed packages and native regressions
         timeout-minutes: 90
+        shell: pwsh
         run: |
-          cargo test --release --locked --target x86_64-pc-windows-msvc --manifest-path src-tauri/Cargo.toml --lib tool_backup -- --test-threads=1
-          if ($LASTEXITCODE -ne 0) { throw 'Windows backup lifecycle tests failed' }
-          cargo test --release --locked --target x86_64-pc-windows-msvc --manifest-path src-tauri/Cargo.toml --lib tool_lifecycle_windows -- --test-threads=1
-          if ($LASTEXITCODE -ne 0) { throw 'Windows CLI runtime repair tests failed' }
-          cargo test --release --locked --target x86_64-pc-windows-msvc --manifest-path src-tauri/Cargo.toml --lib windows_cli_ -- --test-threads=1
-          if ($LASTEXITCODE -ne 0) { throw 'Windows CLI discovery tests failed' }
+          $filters = @(
+            'tool_backup'
+            'tool_lifecycle_windows'
+            'windows_cli_'
+            'osir_identity::tests'
+            'commands::osir_tools::windows_support::tests'
+            'services::osir::windows_codex_package::tests'
+            'services::osir::windows_codex_download::tests'
+            'windows_installer::tests::deployment_errors'
+            'database::compatibility::tests'
+            'tool_lifecycle_windows::tests'
+            'osir_launcher::tests'
+            'mode::controller'
+            'services::provider'
+            'services::osir::session'
+            'services::osir::image_binding::tests'
+            'commands::osir::recovery::tests'
+            'dsh_'
+            'startup::tests'
+            'update_installation_rejects_overlap'
+            'proxy::server'
+            'services::proxy::tests'
+            'proxy::content_encoding::tests'
+            'a1_'
+            'migration_preflight'
+            'database_file_protection'
+            'complete_sql_export'
+            'services::osir::key_creation_state::tests'
+            'uncertain_create_after_restart_never_sends_a_second_post'
+            'window_fit::tests'
+            'codex_config::tests'
+            'transform_codex_anthropic::tests'
+          )
+          Push-Location -LiteralPath $env:GITHUB_WORKSPACE
+          try {
+            $compile = Join-Path $env:RUNNER_TEMP 'cargo-test-build.jsonl'
+            cargo test --release --locked --target x86_64-pc-windows-msvc --manifest-path src-tauri/Cargo.toml --lib --no-run --message-format=json > $compile
+            if ($LASTEXITCODE -ne 0) { throw 'Compilation of the native test executable failed' }
+            $executables = @(
+              Get-Content -LiteralPath $compile |
+                ForEach-Object { ConvertFrom-Json $_ } |
+                Where-Object { $_.reason -eq 'compiler-artifact' -and $_.target.name -eq 'cc_switch_lib' -and $_.profile.test -and $_.executable } |
+                ForEach-Object { $_.executable }
+            )
+            if ($executables.Count -ne 1 -or !(Test-Path -LiteralPath $executables[0] -PathType Leaf)) { throw 'Expected one compiled cc_switch_lib test program' }
+            Set-Location -LiteralPath (Join-Path $env:GITHUB_WORKSPACE 'src-tauri')
+            $nativeExe = (Resolve-Path -LiteralPath $executables[0]).Path
+            $exeSha = (Get-FileHash -LiteralPath $nativeExe -Algorithm SHA256).Hash.ToLowerInvariant()
+            $listing = & $nativeExe --list --format terse @filters
+            if ($LASTEXITCODE -ne 0) { throw 'Could not enumerate native tests' }
+            $selected = @($listing | ForEach-Object { if ($_ -match '^(.*): test$') { $Matches[1] } })
+            if ($selected.Count -lt $filters.Count) { throw 'The test runner did not select the full union of filters' }
+            $results = & $nativeExe --test-threads=1 --format pretty @filters
+            $runCode = $LASTEXITCODE
+            $results | Tee-Object -FilePath (Join-Path $env:RUNNER_TEMP 'native-tests.log')
+            if ($runCode -ne 0) { throw 'A native Windows regression failed' }
+            $passed = @($results | ForEach-Object { if ($_ -match '^test (.+) \.\.\. ok$') { $Matches[1] } })
+            $ignored = @($results | ForEach-Object { if ($_ -match '^test (.+) \.\.\. ignored(?:, .*)?$') { $Matches[1] } })
+            if (Compare-Object ($selected | Sort-Object) (@($passed + $ignored) | Sort-Object)) { throw 'Native test output does not match the enumerated union' }
+            foreach ($filter in $filters) {
+              $matched = @($selected | Where-Object { $_.Contains($filter) }).Count
+              $successful = @($passed | Where-Object { $_.Contains($filter) }).Count
+              if ($matched -lt 1 -or $successful -lt 1) { throw "No passing coverage for $filter" }
+              Write-Host "NATIVE_FILTER filter=$filter matched=$matched passed=$successful"
+            }
+            $nodeVersion = node --version
+            Write-Host "NATIVE_TEST_BINDING checkout=$env:GITHUB_SHA exeSha256=$exeSha node=$nodeVersion"
+            "OSIR_NATIVE_TEST_EXE=$nativeExe" >> $env:GITHUB_ENV
+            "OSIR_NATIVE_TEST_EXE_SHA=$exeSha" >> $env:GITHUB_ENV
+          } finally {
+            Pop-Location
+          }
 
-      - name: Verify existing Codex package discovery and installer identity fixtures
-        run: |
-          cargo test --release --locked --target x86_64-pc-windows-msvc --manifest-path src-tauri/Cargo.toml --lib osir_identity::tests -- --test-threads=1
-          if ($LASTEXITCODE -ne 0) { throw 'Windows startup migration tests failed' }
-          cargo test --release --locked --target x86_64-pc-windows-msvc --manifest-path src-tauri/Cargo.toml --lib commands::osir_tools::windows_support::tests -- --test-threads=1
-          if ($LASTEXITCODE -ne 0) { throw 'Windows installed-tool identity tests failed' }
-          cargo test --release --locked --target x86_64-pc-windows-msvc --manifest-path src-tauri/Cargo.toml --lib services::osir::windows_codex_package::tests -- --test-threads=1
-          if ($LASTEXITCODE -ne 0) { throw 'Windows Codex package identity tests failed' }
-          cargo test --release --locked --target x86_64-pc-windows-msvc --manifest-path src-tauri/Cargo.toml --lib services::osir::windows_codex_download::tests -- --test-threads=1
-          if ($LASTEXITCODE -ne 0) { throw 'Windows Codex download and cancellation tests failed' }
-          cargo test --release --locked --target x86_64-pc-windows-msvc --manifest-path src-tauri/Cargo.toml --lib windows_installer::tests::deployment_errors -- --test-threads=1
-          if ($LASTEXITCODE -ne 0) { throw 'Windows deployment recovery checks failed' }
       - name: Verify a registered Codex installation, local repair and upgrade
         if: inputs.verify_codex_upgrade
-        shell: pwsh
         env:
           OSIR_DISPOSABLE_CODEX_QA: "1"
         run: |
-          $result = cargo test --release --locked --target x86_64-pc-windows-msvc --manifest-path src-tauri/Cargo.toml --lib disposable_codex_install_repair_upgrade -- --ignored --nocapture --test-threads=1 | Out-String
-          Write-Host $result
-          if ($LASTEXITCODE -ne 0 -or $result -notmatch '1 passed; 0 failed') { throw 'Real Codex installation and repair verification failed' }
-
-      - name: Verify provider switching, credential recovery and update ownership
-        run: |
-          $filters = @('database::compatibility::tests', 'tool_lifecycle_windows::tests', 'osir_launcher::tests', 'mode::controller', 'services::provider', 'services::osir::session', 'services::osir::image_binding::tests', 'commands::osir::recovery::tests', 'dsh_', 'startup::tests', 'update_installation_rejects_overlap', 'proxy::server', 'services::proxy::tests', 'proxy::content_encoding::tests', 'a1_', 'migration_preflight', 'database_file_protection', 'complete_sql_export', 'services::osir::key_creation_state::tests', 'uncertain_create_after_restart_never_sends_a_second_post', 'window_fit::tests', 'codex_config::tests', 'transform_codex_anthropic::tests')
-          foreach ($filter in $filters) {
-            $result = cargo test --release --locked --target x86_64-pc-windows-msvc --manifest-path src-tauri/Cargo.toml --lib $filter -- --test-threads=1 | Out-String
+          $scenario = 'disposable_codex_install_repair_upgrade'
+          $exeSha = (Get-FileHash -LiteralPath $env:OSIR_NATIVE_TEST_EXE -Algorithm SHA256).Hash.ToLowerInvariant()
+          if ($exeSha -cne $env:OSIR_NATIVE_TEST_EXE_SHA) { throw 'The native test executable changed before Codex acceptance' }
+          Write-Host "CODEX_TEST_BINDING exeSha256=$exeSha scenario=$scenario"
+          Push-Location -LiteralPath (Join-Path $env:GITHUB_WORKSPACE 'src-tauri')
+          try {
+            $result = & $env:OSIR_NATIVE_TEST_EXE --ignored --nocapture --test-threads=1 $scenario | Out-String
             $code = $LASTEXITCODE
             Write-Host $result
-            if ($code -ne 0 -or $result -notmatch "test result: ok\. [1-9][0-9]* passed;") { throw "Native regression failed or selected no tests: $filter" }
+            if ($code -ne 0 -or $result -notmatch '1 passed; 0 failed') { throw 'Real Codex installation and repair verification failed' }
+          } finally {
+            Pop-Location
           }
 
       - name: Build unsigned NSIS installer and embedded application

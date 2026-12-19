@@ -228,6 +228,7 @@ export function CodexDesktopPanel({
     actualSource: CodexInstallSource;
     githubMirror?: boolean;
     reinstall: boolean;
+    allowTargetShutdown: boolean;
   } | null>(null);
   const [repairConfirmation, setRepairConfirmation] = useState<{
     targetPath: string;
@@ -474,6 +475,11 @@ export function CodexDesktopPanel({
   const active = working || !!status?.operationId;
   const systemInstall = local.data?.installMethod === "microsoft_store";
   const windowsPackageInstall = local.data?.platform === "windows" || windows;
+  const windowsPackageUpdate =
+    !mac &&
+    windowsPackageInstall &&
+    !systemInstall &&
+    local.data?.installedBuild != null;
   useEffect(() => {
     if (systemInstall && source === "osir_mirror") setSource("official");
   }, [systemInstall, source, setSource]);
@@ -765,6 +771,7 @@ export function CodexDesktopPanel({
       expected.targetPath !== local.data?.targetPath ||
       expected.installedBuild !== local.data?.installedBuild ||
       expected.actualSource !== (release.actualSource ?? source) ||
+      expected.allowTargetShutdown !== windowsPackageUpdate ||
       !(expected.reinstall ? canReinstall : canInstall)
     )
       throw new Error("版本、更新源或安装状态已改变，请重新检查。");
@@ -778,6 +785,7 @@ export function CodexDesktopPanel({
         expectedInstalledBuild: expected.installedBuild,
         expectedSource: expected.actualSource,
         ...(expected.reinstall ? { reinstall: true } : {}),
+        ...(expected.allowTargetShutdown ? { allowTargetShutdown: true } : {}),
       });
     } finally {
       if (!windowsPackageInstall) clearRelease();
@@ -794,7 +802,11 @@ export function CodexDesktopPanel({
         handedOff: true as const,
       };
     }
-    if (result.step !== "completed")
+    if (
+      result.step !== "completed" ||
+      (windowsPackageInstall &&
+        (result.installed !== true || result.build !== expected.build))
+    )
       throw new Error(
         windowsPackageInstall
           ? "未能确认安装完成，请重新检测后重试。"
@@ -937,6 +949,7 @@ export function CodexDesktopPanel({
           actualSource: release.actualSource ?? source,
           githubMirror: release.githubMirror,
           reinstall: canReinstall,
+          allowTargetShutdown: windowsPackageUpdate,
         });
       }}
     >
@@ -1490,7 +1503,7 @@ export function CodexDesktopPanel({
               systemInstall
                 ? "安装和更新由 Microsoft Store 完成，完成后请返回重新检测。"
                 : windowsPackageInstall
-                  ? `将从${installConfirmation?.githubMirror ? "GitHub 镜像" : installConfirmation?.actualSource === "osir_mirror" ? "OSIR 下载源" : "官方源"}下载并验证约 ${Math.ceil((release?.release.fullSize ?? 0) / 1_000_000)} MB 的安装包，再由 Windows 为当前用户安装或更新 Codex。请先保存工作并退出 Codex。${failed && message ? "\n" + message : ""}`
+                  ? `将从${installConfirmation?.githubMirror ? "GitHub 镜像" : installConfirmation?.actualSource === "osir_mirror" ? "OSIR 下载源" : "官方源"}下载约 ${Math.ceil((release?.release.fullSize ?? 0) / 1_000_000)} MB 的安装包。${installConfirmation?.allowTargetShutdown ? "\n\n请保存工作、等待任务完成并退出 Codex。若仍被占用，Windows 将关闭 Codex 后台进程，进行中的任务会中断。" : ""}`
                   : installConfirmation?.reinstall
                     ? `将从${CODEX_INSTALL_SOURCES[installConfirmation.actualSource]}下载 ${installConfirmation.version}（构建 ${installConfirmation.build}），安装至 ${installConfirmation.targetPath}。请先保存工作并退出 Codex。`
                     : `将从${installConfirmation ? CODEX_INSTALL_SOURCES[installConfirmation.actualSource] : ""}下载 ${installConfirmation?.version ?? ""}（构建 ${installConfirmation?.build ?? ""}），安装至 ${installConfirmation?.targetPath ?? ""}。请先保存工作并退出 Codex。更新前会备份现有版本，保留会话与配置。${failed && message ? "\n" + message : ""}`
@@ -1498,9 +1511,11 @@ export function CodexDesktopPanel({
             confirmText={
               systemInstall
                 ? "打开商店"
-                : installConfirmation?.reinstall
-                  ? "确认重新安装"
-                  : "确认安装"
+                : installConfirmation?.allowTargetShutdown
+                  ? "关闭并更新"
+                  : installConfirmation?.reinstall
+                    ? "确认重新安装"
+                    : "确认安装"
             }
             cancelText="取消"
             variant="info"

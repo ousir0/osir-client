@@ -751,9 +751,24 @@ mod tests {
         let runtime = root.path().join("Node runtime");
         std::fs::create_dir(&runtime).unwrap();
         let npm = runtime.join("npm.cmd");
+        let resolved = Command::new("node.exe")
+            .args(["-p", "process.execPath"])
+            .output()
+            .expect("Node.js is required for the Windows npm argument test");
+        assert!(resolved.status.success());
+        let node = PathBuf::from(String::from_utf8(resolved.stdout).unwrap().trim());
+        assert!(node.is_absolute() && node.is_file());
+        std::fs::write(
+            runtime.join("argv.cjs"),
+            "process.stdout.write(JSON.stringify(process.argv.slice(2)));",
+        )
+        .unwrap();
         std::fs::write(
             &npm,
-            "@echo off\r\nif not \"%~3\"==\"--prefix\" exit /b 1\r\necho \"%~4\"\r\necho %~6\r\n",
+            format!(
+                "@echo off\r\n{} \"%~dp0argv.cjs\" %*\r\n",
+                win_quote_path_for_batch(node.to_str().unwrap()),
+            ),
         )
         .unwrap();
         let command = npm_update_command_for_paths("codex", &npm, &prefix).unwrap();
@@ -772,11 +787,16 @@ mod tests {
             .unwrap();
         assert!(output.status.success());
         let output = decode_command_output(&output.stdout);
+        let args: Vec<String> = serde_json::from_str(&output).unwrap();
         assert_eq!(
-            output.lines().collect::<Vec<_>>(),
+            args,
             [
-                format!("\"{}\"", prefix.display()).as_str(),
-                "--include=optional"
+                "i",
+                "-g",
+                "--prefix",
+                prefix.to_str().unwrap(),
+                "@openai/codex@latest",
+                "--include=optional",
             ],
         );
     }

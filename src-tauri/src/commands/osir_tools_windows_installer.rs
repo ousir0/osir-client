@@ -142,26 +142,15 @@ impl Installer {
         ensure_closed(&current.root)?;
         *self.checked.lock().map_err(|_| "安装状态不可用")? = None;
         operation.phase("applying")?;
-        let root = support::ps_literal(&current.root);
-        let version = support::ps_literal(&current.version);
-        // Re-read the Store registration in the deployment process. Never
-        // register a manifest path supplied by the renderer.
         let script = format!(
             r#"
-$packages = @(Get-AppxPackage -Name '{identity}' -ErrorAction Stop | Where-Object {{
-    $_.PackageFamilyName -eq '{family}' -and $_.Publisher -eq '{publisher}' -and
-    $_.SignatureKind -eq 'Store' -and [string]$_.Version -eq {version} -and
-    $_.InstallLocation -eq {root}
-}})
-if ($packages.Count -ne 1) {{ throw 'registration changed' }}
-$manifest = Join-Path $packages[0].InstallLocation 'AppxManifest.xml'
+{registration}
+$manifest = Join-Path $target[0].InstallLocation 'AppxManifest.xml'
 Add-AppxPackage -Register $manifest -DisableDevelopmentMode -ErrorAction Stop
 "#,
-            identity = package::PACKAGE_IDENTITY,
-            family = package::PACKAGE_FAMILY,
-            publisher = package::PACKAGE_PUBLISHER
+            registration = registration_check(&current),
         );
-        deploy(&script).await?;
+        deploy(&script).await.map_err(DeploymentFailure::message)?;
         let repaired = verified_installation(&current.version).await?;
         repaired.confirm(target, expected_build)?;
         Ok(json!({"step":"completed","installed":true,"build":expected_build}))
@@ -169,12 +158,12 @@ Add-AppxPackage -Register $manifest -DisableDevelopmentMode -ErrorAction Stop
 
     pub async fn install(
         &self,
-        _app: &tauri::AppHandle,
         source: InstallSource,
         expected_build: u64,
         target: Option<String>,
         expected_installed: Option<u64>,
         expected_source: Option<InstallSource>,
+        allow_target_shutdown: bool,
     ) -> Result<Value, String> {
         if crate::distribution::is_isolated() {
             return Err("隔离开发环境不能安装本机 Windows 应用，请在正式版中操作".into());
@@ -184,7 +173,7 @@ Add-AppxPackage -Register $manifest -DisableDevelopmentMode -ErrorAction Stop
             biased;
             _ = operation.cancelled() => Err("操作已取消".into()),
             result = self.install_checked(
-                source,expected_build,target,expected_installed,expected_source,&operation,
+                source, expected_build, target, expected_installed, expected_source, allow_target_shutdown, &operation,
             ) => result,
         }
     }
@@ -196,6 +185,7 @@ Add-AppxPackage -Register $manifest -DisableDevelopmentMode -ErrorAction Stop
         target: Option<String>,
         expected_installed: Option<u64>,
         expected_source: Option<InstallSource>,
+        allow_target_shutdown: bool,
         operation: &Operation<'_>,
     ) -> Result<Value, String> {
         let _guard = windows::guard()?;
@@ -270,11 +260,24 @@ Add-AppxPackage -Register $manifest -DisableDevelopmentMode -ErrorAction Stop
                 ensure_closed(&path)?;
             }
             operation.phase("applying")?;
-            let path = support::ps_literal(&package_file.path().to_string_lossy());
-            let deployment =
-                deploy(&format!("Add-AppxPackage -Path {path} -ErrorAction Stop")).await;
-            if let Err(error) = verified_installation(&plan.release.package_version).await {
-                return Err(deployment.err().unwrap_or(error));
+            let package = support::ps_literal(&package_file.path().to_string_lossy());
+            let command = format!("Add-AppxPackage -Path {package} -ErrorAction Stop");
+            let version = &plan.release.package_version;
+            if let Err(failure) = deploy_and_verify(&command, version).await {
+                if !failure.can_retry(allow_target_shutdown, current_build) {
+                    return Err(failure.message());
+                }
+                // Recheck the confirmed target after Windows' first attempt. The verified
+                // MSIX stays locked through both attempts, including any background shutdown.
+                let registered = support::registered_codex()
+                    .await?
+                    .ok_or("安装状态已变化，请重新检测后重试")?;
+                registered.confirm(Some(&current_target), current_build)?;
+                ensure_closed(&registered.root)?;
+                let retry = confirmed_upgrade_command(&registered, &command)?;
+                deploy_and_verify(&retry, version)
+                    .await
+                    .map_err(DeploymentFailure::message)?;
             }
         }
         *self.checked.lock().map_err(|_| "安装状态不可用")? = None;
@@ -444,7 +447,86 @@ fn ensure_closed(root: &str) -> Result<(), String> {
     Ok(())
 }
 
-async fn deploy(command: &str) -> Result<(), String> {
+// Read the Store registration again inside the deployment process. Never
+// register a manifest or select an application from a renderer-supplied path.
+fn registration_check(registered: &support::CodexRegistration) -> String {
+    format!(
+        r#"
+$target = @(Get-AppxPackage -Name '{identity}' -ErrorAction Stop | Where-Object {{
+    $_.PackageFamilyName -eq '{family}' -and $_.Publisher -eq '{publisher}' -and
+    $_.SignatureKind -eq 'Store' -and [string]$_.Version -eq {version} -and
+    $_.InstallLocation -eq {root}
+}})
+if ($target.Count -ne 1) {{ throw 'registration changed' }}
+"#,
+        identity = package::PACKAGE_IDENTITY,
+        family = package::PACKAGE_FAMILY,
+        publisher = package::PACKAGE_PUBLISHER,
+        version = support::ps_literal(&registered.version),
+        root = support::ps_literal(&registered.root),
+    )
+}
+
+fn confirmed_upgrade_command(
+    registered: &support::CodexRegistration,
+    command: &str,
+) -> Result<String, String> {
+    if registered.entry.is_none() {
+        return Err("无法确认 Codex 启动位置，请修复后再更新".into());
+    }
+    // AppX may close package processes from other sessions. Check the manifest's
+    // applications across sessions immediately before asking Windows to retry.
+    Ok(format!(
+        r#"
+{registration}
+$manifest = Get-AppxPackageManifest -Package $target[0].PackageFullName -ErrorAction Stop
+$apps = @($manifest.Package.Applications.Application | ForEach-Object {{
+    [IO.Path]::GetFileNameWithoutExtension([string]$_.Executable)
+}} | Where-Object {{ $_ }})
+if (!$apps.Count) {{ throw 'missing application entry' }}
+$active = @(Get-Process -ErrorAction Stop | Where-Object {{
+    $_.ProcessName -in $apps -and (!$_.Path -or $_.Path.StartsWith({root} + '\', [StringComparison]::OrdinalIgnoreCase))
+}})
+if ($active.Count) {{ throw '0x80073D02' }}
+{command} -ForceTargetApplicationShutdown
+"#,
+        registration = registration_check(registered),
+        root = support::ps_literal(&registered.root),
+    ))
+}
+
+#[derive(Debug)]
+enum DeploymentFailure {
+    PackageInUse,
+    Other(String),
+}
+
+impl DeploymentFailure {
+    fn can_retry(&self, confirmed: bool, installed: Option<u64>) -> bool {
+        confirmed && installed.is_some() && matches!(self, Self::PackageInUse)
+    }
+
+    fn message(self) -> String {
+        match self {
+            Self::PackageInUse => {
+                "请保存工作并退出 Codex，等待后台任务结束后重试。若仍被占用，请重启 Windows 后重试"
+                    .into()
+            }
+            Self::Other(message) => message,
+        }
+    }
+}
+
+async fn deploy_and_verify(command: &str, version: &str) -> Result<(), DeploymentFailure> {
+    let deployment = deploy(command).await;
+    // A concurrent Store deployment may have completed even if our command failed.
+    verified_installation(version)
+        .await
+        .map(|_| ())
+        .map_err(|error| deployment.err().unwrap_or(DeploymentFailure::Other(error)))
+}
+
+async fn deploy(command: &str) -> Result<(), DeploymentFailure> {
     // Only return a known error code. Deployment diagnostics can contain
     // user paths, account identifiers and unrelated package names.
     let script = format!(
@@ -455,21 +537,25 @@ try {{
 }} catch {{
     $detail = [string]$_.Exception.Message + ' ' + [string]$_.FullyQualifiedErrorId
     $code = [regex]::Match($detail, '(?i)0x(80073D02|80073D06|80073CFB|80073CF3|80073CFD|80073CF4|80070070|80070005|80073CFF|80073D01|80070020)\b')
-    if ($code.Success) {{ $code.Value | ConvertTo-Json -Compress }} else {{ 'false' }}
+    if ($detail -match '0x80070020\b') {{ '0x80070020' | ConvertTo-Json -Compress }}
+    elseif ($code.Success) {{ $code.Value | ConvertTo-Json -Compress }} else {{ 'false' }}
 }}
 "#
     );
-    let report = support::powershell(&script, Duration::from_secs(600)).await?;
+    let report = support::powershell(&script, Duration::from_secs(600))
+        .await
+        .map_err(DeploymentFailure::Other)?;
     if report == true {
         return Ok(());
     }
-    Err(match report
+    let message = match report
         .as_str()
         .unwrap_or_default()
         .to_ascii_uppercase()
         .as_str()
     {
-        "0X80073D02" | "0X80070020" => "Codex 文件正在使用，请保存工作、退出 Codex 后重试",
+        "0X80073D02" => return Err(DeploymentFailure::PackageInUse),
+        "0X80070020" => "Codex 文件正在使用，请保存工作、退出 Codex 后重试",
         "0X80073D06" | "0X80073CFB" => "已存在相同或更新版本，请重新检测。如仍无法打开，请选择修复",
         "0X80073CF3" | "0X80073CFD" => {
             "请通过 Microsoft Store 更新 Codex 和所需组件，并检查 Windows 更新"
@@ -479,8 +565,8 @@ try {{
             "Windows 限制了安装，请尝试 Microsoft Store 或联系设备管理员"
         }
         _ => "Windows 未完成安装，请重新检测后重试，或通过 Microsoft Store 更新 Codex",
-    }
-    .into())
+    };
+    Err(DeploymentFailure::Other(message.into()))
 }
 
 async fn verified_installation(version: &str) -> Result<support::CodexRegistration, String> {
@@ -606,6 +692,8 @@ mod tests {
     async fn deployment_errors_are_actionable_and_exclude_diagnostics() {
         for (code, advice) in [
             ("0x80073D02", "退出"),
+            ("0x80070020", "正在使用"),
+            ("0x80073D02 0x80070020", "正在使用"),
             ("0x80073d06", "重新检测"),
             ("0x80073cf3", "所需组件"),
             ("0x80070070", "磁盘空间"),
@@ -615,6 +703,10 @@ mod tests {
             let error = deploy(&format!("throw 'private-fixture {code}'"))
                 .await
                 .unwrap_err();
+            assert!(!error.can_retry(false, Some(100)));
+            assert!(!error.can_retry(true, None));
+            assert_eq!(error.can_retry(true, Some(100)), code == "0x80073D02");
+            let error = error.message();
             assert!(error.contains(advice), "{error}");
             assert!(!error.contains("private-fixture"));
         }
@@ -655,7 +747,15 @@ mod tests {
             assert!(build > previous.unwrap_or(0));
             let op = installer.operations.start().unwrap();
             let result = installer
-                .install_checked(source, build, Some(target), previous, Some(source), &op)
+                .install_checked(
+                    source,
+                    build,
+                    Some(target),
+                    previous,
+                    Some(source),
+                    previous.is_some(),
+                    &op,
+                )
                 .await
                 .unwrap();
             assert_eq!(result["installed"], true);

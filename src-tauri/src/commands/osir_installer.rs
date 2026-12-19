@@ -122,7 +122,10 @@ pub async fn osir_codex_install_start(
     expected_installed_build: Option<u64>,
     expected_source: Option<InstallSource>,
     reinstall: Option<bool>,
+    allow_target_shutdown: Option<bool>,
 ) -> Result<Value, String> {
+    #[cfg(not(target_os = "windows"))]
+    let _ = allow_target_shutdown;
     let reinstall = reinstall.unwrap_or(false);
     if reinstall
         && (!cfg!(target_os = "macos")
@@ -156,15 +159,16 @@ pub async fn osir_codex_install_start(
     #[cfg(not(target_os = "macos"))]
     #[cfg(target_os = "windows")]
     {
+        let _ = app;
         let result = state
             .windows
             .install(
-                &app,
                 source,
                 expected_build,
                 target_path,
                 expected_installed_build,
                 expected_source,
+                allow_target_shutdown.unwrap_or(false),
             )
             .await;
         super::osir_tools::invalidate_inventory().await;
